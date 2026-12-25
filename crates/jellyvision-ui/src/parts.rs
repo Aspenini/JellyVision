@@ -85,6 +85,7 @@ fn kind_icon(kind: ItemKind) -> &'static Icon {
     match kind {
         ItemKind::Series | ItemKind::Season | ItemKind::Episode => &SERIES,
         ItemKind::Person => &PERSON,
+        ItemKind::Playlist => &PLAYLIST,
         ItemKind::Movie | ItemKind::Video | ItemKind::MusicVideo => &FILM,
         _ => &FOLDER,
     }

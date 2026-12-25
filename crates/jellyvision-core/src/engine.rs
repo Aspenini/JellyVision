@@ -55,6 +55,17 @@ pub enum Command {
         transcode: bool,
         want: Want,
     },
+    /// Asks for [`Event::Playlists`].
+    Playlists,
+    AddToPlaylist {
+        playlist: AddTo,
+        items: Vec<String>,
+    },
+    /// Edits are made in the order they were asked for.
+    EditPlaylist {
+        id: String,
+        edit: PlaylistEdit,
+    },
     Report(Tick),
     /// Another version of the same video took over from this one, which the server can drop.
     Replaced(Arc<Playback>),
@@ -63,6 +74,24 @@ pub enum Command {
     SaveConfig(Box<Config>),
     /// Drops the sender once the settings and playback reports sent before this are through.
     Flush(mpsc::Sender<()>),
+}
+
+/// Where to add something.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AddTo {
+    /// A new playlist of this name.
+    New(String),
+    Known {
+        id: String,
+        name: String,
+    },
+}
+
+/// Both name an item by its [`Item::playlist_item_id`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlaylistEdit {
+    Remove(String),
+    Move { entry: String, to: usize },
 }
 
 /// Never shows up in a log.
@@ -238,6 +267,14 @@ pub enum Event {
         id: String,
         data: UserData,
     },
+    Playlists(Vec<Item>),
+    /// Something was added to the playlist of this name.
+    AddedTo(String),
+    /// The edits asked for are made, or couldn't be, and this is what the playlist holds now.
+    PlaylistItems {
+        id: String,
+        items: Vec<Item>,
+    },
     Playable(Arc<Playback>),
     PlayFailed(String),
     Network(Network),
@@ -385,6 +422,7 @@ struct Session {
     search: Slot,
     play: Slot,
     reports: UnboundedSender<Due>,
+    edits: UnboundedSender<(String, PlaylistEdit)>,
     _sync: Slot,
     _art: Slot,
     _relay: Slot,
@@ -495,6 +533,8 @@ impl Core {
         // Not in a slot: the last report still goes out while the session is taken down.
         let (reports, due) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(shared.clone().send_reports(due));
+        let (edits, asked) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(shared.clone().edit_playlists(asked));
         self.session = Some(Session {
             shared,
             home: Slot::default(),
@@ -503,6 +543,7 @@ impl Core {
             search: Slot::default(),
             play: Slot::default(),
             reports,
+            edits,
             _sync: sync,
             _art: art,
             _relay: serve,
@@ -704,6 +745,17 @@ impl Session {
             // Only fails if the task sending them panicked, and then there is nothing left to do.
             Command::Report(tick) => drop(self.reports.send(Due::Tick(tick))),
             Command::Flush(done) => drop(self.reports.send(Due::Flush(done))),
+            Command::Playlists => {
+                drop(tokio::spawn(async move {
+                    if let Some(all) = shared.heard(shared.client.playlists().await) {
+                        shared.out.send(Event::Playlists(all));
+                    }
+                }));
+            }
+            Command::AddToPlaylist { playlist, items } => {
+                drop(tokio::spawn(async move { shared.add_to_playlist(playlist, items).await }));
+            }
+            Command::EditPlaylist { id, edit } => drop(self.edits.send((id, edit))),
             Command::Refresh => shared.refresh.notify_one(),
             Command::Connect(_)
             | Command::SignIn { .. }
@@ -871,7 +923,7 @@ impl Shared {
         self.db(move |s| s.put(&[item], None)).await;
         let similar = async {
             match kind {
-                ItemKind::Person => None,
+                ItemKind::Person | ItemKind::Playlist => None,
                 _ => Some(self.client.similar(&id, 16).await),
             }
         };
@@ -879,6 +931,7 @@ impl Shared {
             match kind {
                 ItemKind::BoxSet => Some(self.client.collection(&id).await),
                 ItemKind::Person => Some(self.client.titles_with(&id).await),
+                ItemKind::Playlist => Some(self.client.playlist(&id).await),
                 _ => None,
             }
         };
@@ -888,6 +941,13 @@ impl Shared {
                 None => None,
             }
         });
+        // The store has the items, but not the places in one playlist that edits go by.
+        let places: Option<Vec<_>> = match &titles {
+            Some(Ok(all)) if kind == ItemKind::Playlist => {
+                Some(all.iter().map(|i| i.playlist_item_id.clone()).collect())
+            }
+            _ => None,
+        };
         for (list, items) in [("similar", similar), ("titles", titles)] {
             if let Some(items) = items.and_then(|i| self.heard(i)) {
                 self.put_list(format!("{list}/{id}"), items).await;
@@ -905,7 +965,13 @@ impl Shared {
             }
         }
         let _order = self.telling.lock().await;
-        let fresh = self.detail_from_cache(&id).await;
+        let mut fresh = self.detail_from_cache(&id).await;
+        let titles = fresh.as_mut().and_then(|d| d.titles.as_mut());
+        if let (Some(titles), Some(places)) = (titles, places)
+            && titles.len() == places.len()
+        {
+            titles.iter_mut().zip(places).for_each(|(item, place)| item.playlist_item_id = place);
+        }
         if let Some(detail) = fresh.filter(|f| cached.as_ref() != Some(f)) {
             self.out.send(Event::Detail(Box::new(detail)));
         }
@@ -948,6 +1014,44 @@ impl Shared {
             items.extend(self.heard(found).into_iter().flatten().filter(|i| known.insert(i.id.clone())));
         }
         self.out.send(Event::SearchResults { query, items, searching: false });
+    }
+
+    // ---- Playlists ----
+
+    async fn add_to_playlist(&self, playlist: AddTo, items: Vec<String>) {
+        let (answer, name) = match playlist {
+            AddTo::New(name) => (self.client.create_playlist(&name, &items).await, name),
+            AddTo::Known { id, name } => (self.client.add_to_playlist(&id, &items).await, name),
+        };
+        if let Err(e) = &answer {
+            self.out.send(Event::Error(format!("Nothing was added to {name}: {e}")));
+        }
+        if self.heard(answer).is_some() {
+            self.out.send(Event::AddedTo(name));
+            // The first playlist brings a library of its own with it.
+            self.refresh.notify_one();
+        }
+    }
+
+    async fn edit_playlists(self: Arc<Self>, mut asked: UnboundedReceiver<(String, PlaylistEdit)>) {
+        while let Some((id, edit)) = asked.recv().await {
+            let answer = match &edit {
+                PlaylistEdit::Remove(entry) => self.client.remove_from_playlist(&id, entry).await,
+                PlaylistEdit::Move { entry, to } => self.client.move_in_playlist(&id, entry, *to).await,
+            };
+            if let Err(e) = &answer {
+                self.out.send(Event::Error(format!("The playlist couldn't be changed: {e}")));
+            }
+            self.heard(answer);
+            // The interface is ahead of this until the last edit is through.
+            if asked.is_empty()
+                && let Some(items) = self.heard(self.client.playlist(&id).await)
+                && asked.is_empty()
+            {
+                self.put_list(format!("titles/{id}"), items.clone()).await;
+                self.out.send(Event::PlaylistItems { id, items });
+            }
+        }
     }
 
     // ---- Marks ----

@@ -162,6 +162,42 @@ fn a_favourite_set_offline_reaches_the_server_later_and_then_stays() {
 }
 
 #[test]
+fn a_playlist_is_made_changed_in_order_and_remembered() {
+    let (server, _dir, app) = fresh(20);
+    app.sign_in(&server);
+    let items = vec!["movie00002".to_owned(), "movie00004".into()];
+    app.engine.send(Command::AddToPlaylist { playlist: AddTo::New("For later".into()), items });
+    app.wait("the new playlist", |e| matches!(e, Event::AddedTo(name) if name == "For later").then_some(()));
+    app.engine.send(Command::Playlists);
+    let known = app.wait("the playlists", |e| if let Event::Playlists(all) = e { Some(all.clone()) } else { None });
+    let made = known.iter().find(|p| p.name == "For later").unwrap();
+    let playlist = AddTo::Known { id: made.id.clone(), name: made.name.clone() };
+    app.engine.send(Command::AddToPlaylist { playlist, items: vec!["movie00002".into(), "movie00009".into()] });
+    app.wait("the addition", |e| matches!(e, Event::AddedTo(_)).then_some(()));
+    assert_eq!(server.playlist("For later"), ["movie00002", "movie00004", "movie00002", "movie00009"]);
+
+    app.engine.send(Command::Detail(made.id.clone()));
+    let entries: Vec<_> = app.wait("the places", |e| match e {
+        Event::Detail(d) => d.titles.as_ref()?.iter().map(|i| i.playlist_item_id.clone()).collect(),
+        _ => None,
+    });
+    assert_eq!(entries.iter().collect::<std::collections::HashSet<_>>().len(), 4, "one film, two places");
+    let edit = |edit| app.engine.send(Command::EditPlaylist { id: made.id.clone(), edit });
+    edit(PlaylistEdit::Move { entry: entries[3].clone(), to: 0 });
+    edit(PlaylistEdit::Remove(entries[0].clone()));
+    let left = app.wait("the outcome", |e| match e {
+        Event::PlaylistItems { items, .. } if items.len() == 3 => {
+            Some(items.iter().map(|i| i.id.clone()).collect::<Vec<_>>())
+        }
+        _ => None,
+    });
+    assert_eq!(left, ["movie00009", "movie00004", "movie00002"]);
+    assert_eq!(server.playlist("For later"), left);
+    server.set_online(false);
+    assert_eq!(app.titles(&made.id), left, "still there without the server");
+}
+
+#[test]
 fn a_second_sync_asks_only_for_changes_and_notices_deletions() {
     let (server, _dir, app) = fresh(650);
     app.sign_in(&server);
@@ -170,9 +206,9 @@ fn a_second_sync_asks_only_for_changes_and_notices_deletions() {
     server.remove("movie00100");
     app.engine.send(Command::Refresh);
     app.whole_library("library-movies", 649);
-    // Two deltas and a count for each of three libraries, and one list of ids.
+    // Two deltas and a count for each of four libraries, and one list of ids.
     std::thread::sleep(Duration::from_millis(300));
-    assert!(server.count("GET /Items") - before <= 10, "{}", server.count("GET /Items") - before);
+    assert!(server.count("GET /Items") - before <= 13, "{}", server.count("GET /Items") - before);
 }
 
 #[test]

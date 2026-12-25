@@ -1,4 +1,5 @@
 use crate::art::{self, Art};
+use crate::pages::add_to::Adding;
 use crate::queue::Queue;
 use crate::theme::{Theme, theme};
 use crate::video::Video;
@@ -113,6 +114,8 @@ pub struct Ui {
     pub(crate) fitted: Option<f64>,
     /// Where sound can go, as far as the player has said.
     pub(crate) devices: Arc<[Device]>,
+    /// The open "Add to a playlist" dialog.
+    pub(crate) adding: Option<Adding>,
     pub(crate) notice: Option<(String, f64)>,
     /// Brightness of the scenery behind a page, dimmed as the page scrolls over it.
     pub(crate) scenery: Live<f32>,
@@ -154,6 +157,7 @@ impl Ui {
             full: Cell::new(false),
             fitted: None,
             devices: Arc::new([]),
+            adding: None,
             notice: None,
             scenery: Live::new(1.0),
             clock: 0.0,
@@ -269,7 +273,18 @@ impl Ui {
                         tx.focus_when_shown("favorite", tx.focus_visible());
                     }
                 }
-                self.detail = Some(*detail);
+                let mut detail = *detail;
+                // The stored copy comes first and has no places to edit by; those shown still hold.
+                if let Some(old) = self.detail.as_ref().filter(|d| d.item.id == detail.item.id)
+                    && let (Some(old), Some(new)) = (&old.titles, &mut detail.titles)
+                    && old.len() == new.len()
+                    && old.iter().zip(new.iter()).all(|(a, b)| a.id == b.id)
+                {
+                    for (old, new) in old.iter().zip(new) {
+                        new.playlist_item_id = new.playlist_item_id.take().or_else(|| old.playlist_item_id.clone());
+                    }
+                }
+                self.detail = Some(detail);
             }
             Event::DetailFailed(id) => self.detail_failed = Some(id),
             Event::SearchResults { query, items, searching } => {
@@ -287,6 +302,12 @@ impl Ui {
                 self.art.dropped(&image);
             }
             Event::UserData { id, data } => self.update_marks(&id, &data),
+            Event::Playlists(all) => self.playlists_known(all),
+            Event::AddedTo(name) => self.say(format!("Added to {name}")),
+            Event::PlaylistItems { id, items } => match &mut self.detail {
+                Some(d) if d.item.id == id => d.titles = Some(items),
+                _ => return false,
+            },
             Event::Playable(playback) => return self.on_playable(playback),
             Event::PlayFailed(why) => self.on_play_failed(why),
             Event::Network(now) => {

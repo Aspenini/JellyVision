@@ -662,6 +662,40 @@ fn a_collection_plays_through_and_its_queue_can_be_changed() {
 }
 
 #[test]
+fn a_playlist_is_made_from_a_film_reordered_and_played() {
+    let mut t = Test::home();
+    t.click("rail-page-library-library-movies");
+    t.until("the films", |t| t.rt.state.shelf.as_ref().is_some_and(|s| !s.cards.is_empty()));
+    let film = t.rt.state.shelf.as_ref().unwrap().cards[0].id.clone();
+    t.click(&film);
+    t.until("the film", |t| t.has("add-to-playlist"));
+    t.click("add-to-playlist");
+    t.until("the known ones", |t| t.has("add-to-playlist0"));
+    t.press(Key::Escape);
+    assert!(!t.has("add-to") && *t.rt.state.page() == Page::Detail(film.clone()), "only the dialog went");
+    t.click("add-to-playlist");
+    t.until("the name", |t| t.focus() == "add-to-name");
+    t.type_text("For later");
+    t.press(Key::Enter);
+    t.until("the word", |t| t.says("Added to For later"));
+    assert_eq!(t.server.playlist("For later"), [film.as_str()]);
+
+    t.click("rail-page-library-library-playlists");
+    t.until("the playlists", |t| t.has("playlist0"));
+    t.click("playlist0");
+    t.until("its films", |t| t.has("track-down-0"));
+    t.click("track-down-0");
+    t.click("track-out-2");
+    let wanted = ["series001s1e2", "movie00005", "movie00005"];
+    t.until("the server to know", |t| t.server.playlist("Rainy Sundays") == wanted);
+    t.click("play-track-1");
+    t.until("the second", |t| {
+        t.rt.state.watching.as_ref().is_some_and(|w| w.id == "movie00005" && w.playback.is_some())
+    });
+    assert_eq!(t.rt.state.queue.as_ref().map(|q| (q.at, q.items.len())), Some((1, 3)));
+}
+
+#[test]
 fn chapters_can_be_picked_and_stepped_through() {
     let mut t = Test::home();
     t.play_next_up();

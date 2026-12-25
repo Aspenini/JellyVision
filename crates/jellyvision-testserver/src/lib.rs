@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 pub const TOKEN: &str = "test-token";
 const MOVIES: &str = "library-movies";
 const SHOWS: &str = "library-shows";
+const PLAYLISTS: &str = "library-playlists";
 const COLLECTIONS: &str = "library-collections";
 const TICKS: i64 = 10_000_000;
 
@@ -37,6 +38,9 @@ struct State {
     bodies: Mutex<Vec<(String, Value)>>,
     items: Mutex<Vec<Value>>,
     marks: Mutex<Marks>,
+    /// What is in each playlist: the entry's own id, then the item's.
+    playlists: Mutex<HashMap<String, Vec<(String, String)>>>,
+    entries: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -68,7 +72,11 @@ impl Server {
             bodies: Mutex::default(),
             items: Mutex::new(items),
             marks: Mutex::new(marks),
+            playlists: Mutex::default(),
+            entries: AtomicUsize::new(0),
         });
+        let first = ["movie00005", "series001s1e2", "movie00011", "movie00005"];
+        state.new_playlist("Rainy Sundays", &first.map(str::to_owned));
         let shared = state.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -98,6 +106,14 @@ impl Server {
 
     pub fn is_favorite(&self, id: &str) -> bool {
         self.state.marks.lock().unwrap().favorites.contains(id)
+    }
+
+    /// The items of the playlist called `name`, in order.
+    pub fn playlist(&self, name: &str) -> Vec<String> {
+        let id = self.state.pick(|i| i["Type"] == "Playlist" && i["Name"] == name).pop().map(|i| text(&i["Id"]));
+        let playlists = self.state.playlists.lock().unwrap();
+        let entries = id.and_then(|id| playlists.get(&id).cloned()).unwrap_or_default();
+        entries.into_iter().map(|(_, item)| item).collect()
     }
 
     /// How many requests so far had this method and path start.
@@ -224,6 +240,35 @@ fn page(items: Vec<Value>) -> Value {
 }
 
 impl State {
+    fn new_playlist(&self, name: &str, items: &[String]) -> String {
+        let id = format!("playlist{}", self.playlists.lock().unwrap().len());
+        self.playlists.lock().unwrap().insert(id.clone(), Vec::new());
+        self.items.lock().unwrap().push(json!({
+            "Id": id, "Name": name, "SortName": name.to_lowercase(), "Type": "Playlist", "ImageTags": { "Primary": "t1" },
+            "DateCreated": "2026-05-01T12:00:00.0000000Z",
+        }));
+        self.fill_playlist(&id, items);
+        id
+    }
+
+    /// Like the real one, puts all of its episodes in for a series.
+    fn fill_playlist(&self, id: &str, items: &[String]) {
+        for item in items {
+            let episodes = self.pick(|i| i["Type"] == "Episode" && i["SeriesId"] == *item);
+            let ids = if episodes.is_empty() {
+                vec![item.clone()]
+            } else {
+                episodes.iter().map(|e| text(&e["Id"])).collect()
+            };
+            for item in ids {
+                let entry = format!("entry{}", self.entries.fetch_add(1, Ordering::SeqCst));
+                if let Some(list) = self.playlists.lock().unwrap().get_mut(id) {
+                    list.push((entry, item));
+                }
+            }
+        }
+    }
+
     fn answer(&self, r: &Request) -> Option<Value> {
         let parts: Vec<&str> = r.path.trim_matches('/').split('/').collect();
         let auth =
@@ -246,6 +291,7 @@ impl State {
             ("GET", ["UserViews"]) => page(vec![
                 json!({ "Id": MOVIES, "Name": "Films", "Type": "CollectionFolder", "CollectionType": "movies" }),
                 json!({ "Id": SHOWS, "Name": "Series", "Type": "CollectionFolder", "CollectionType": "tvshows" }),
+                json!({ "Id": PLAYLISTS, "Name": "Playlists", "Type": "CollectionFolder", "CollectionType": "playlists" }),
                 json!({ "Id": COLLECTIONS, "Name": "Preserved Collections", "Type": "CollectionFolder", "CollectionType": "boxsets" }),
             ]),
             ("GET", ["Items"]) => self.query(r),
@@ -283,6 +329,35 @@ impl State {
             ("GET", ["Shows", id, what]) => {
                 let kind = if *what == "Seasons" { "Season" } else { "Episode" };
                 page(self.pick(|i| i["Type"] == kind && i["SeriesId"] == *id))
+            }
+            ("POST", ["Playlists"]) => {
+                let ids: Vec<_> = r.body["Ids"].as_array()?.iter().map(text).collect();
+                json!({ "Id": self.new_playlist(r.body["Name"].as_str()?, &ids) })
+            }
+            ("POST", ["Playlists", id, "Items"]) => {
+                self.fill_playlist(id, &r.query.get("ids")?.split(',').map(str::to_owned).collect::<Vec<_>>());
+                Value::Null
+            }
+            ("GET", ["Playlists", id, "Items"]) => {
+                let entries = self.playlists.lock().unwrap().get(*id)?.clone();
+                let found = entries.into_iter().filter_map(|(entry, item)| {
+                    let mut item = self.pick(|i| i["Id"] == *item).pop()?;
+                    item["PlaylistItemId"] = json!(entry);
+                    Some(item)
+                });
+                page(found.collect())
+            }
+            ("DELETE", ["Playlists", id, "Items"]) => {
+                let gone: Vec<&str> = r.query.get("entryIds")?.split(',').collect();
+                self.playlists.lock().unwrap().get_mut(*id)?.retain(|(entry, _)| !gone.contains(&entry.as_str()));
+                Value::Null
+            }
+            ("POST", ["Playlists", id, "Items", entry, "Move", to]) => {
+                let mut all = self.playlists.lock().unwrap();
+                let list = all.get_mut(*id)?;
+                let moved = list.remove(list.iter().position(|(e, _)| e == entry)?);
+                list.insert(to.parse::<usize>().ok()?.min(list.len()), moved);
+                Value::Null
             }
             ("GET", ["MediaSegments", _]) => {
                 page(vec![json!({ "Type": "Intro", "StartTicks": 5 * TICKS, "EndTicks": 25 * TICKS })])
@@ -331,7 +406,9 @@ impl State {
     fn query(&self, r: &Request) -> Value {
         let number = |k: &str| r.query.get(k).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         // Nothing here ever changes its save date, so a delta is always empty.
-        if r.query.contains_key("minDateLastSaved") || r.query.contains_key("minDateLastSavedForUser") {
+        // Except for playlists, which are made while the app runs.
+        let playlists = r.query.get("includeItemTypes").is_some_and(|k| k == "Playlist");
+        if !playlists && r.query.contains_key("minDateLastSaved") || r.query.contains_key("minDateLastSavedForUser") {
             return page(Vec::new());
         }
         let parent = r.query.get("parentId").map_or("", String::as_str);

@@ -463,6 +463,8 @@ fn numbers(item: &Item) -> (Option<i32>, Option<i32>) {
 /// Lists leave out what only a detail page asks for. An update from a list must not blank it.
 fn keep_details(new: &Item, old: Option<&Item>) -> Item {
     let mut item = new.clone();
+    // It can be in many playlists, and in one more than once.
+    item.playlist_item_id = None;
     if let Some(old) = old {
         if item.people.is_empty() {
             item.people.clone_from(&old.people);

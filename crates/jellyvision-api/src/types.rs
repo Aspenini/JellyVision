@@ -227,6 +227,8 @@ pub struct Item {
     pub user_data: UserData,
     #[serde(deserialize_with = "or_default")]
     pub chapters: Vec<Chapter>,
+    /// The place it has in the playlist it was asked for from.
+    pub playlist_item_id: Option<String>,
     /// Small pictures from all along the video, by media source and by width.
     #[serde(deserialize_with = "or_default")]
     pub trickplay: BTreeMap<String, BTreeMap<String, Trickplay>>,

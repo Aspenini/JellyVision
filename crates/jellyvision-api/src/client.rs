@@ -217,6 +217,49 @@ impl Client {
         Ok(self.get::<ItemPage>("Items", &query).await?.items)
     }
 
+    // ---- Playlists ----
+
+    pub async fn playlists(&self) -> Result<Vec<Item>, ApiError> {
+        let query = [
+            ("userId", self.user()?),
+            ("includeItemTypes", "Playlist"),
+            ("recursive", "true"),
+            ("sortBy", "SortName"),
+            ("fields", LIST_FIELDS),
+        ];
+        Ok(self.get::<ItemPage>("Items", &query).await?.items)
+    }
+
+    pub async fn playlist(&self, id: &str) -> Result<Vec<Item>, ApiError> {
+        let query = [("userId", self.user()?), ("fields", LIST_FIELDS)];
+        Ok(self.get::<ItemPage>(&format!("Playlists/{id}/Items"), &query).await?.items)
+    }
+
+    /// A series or an album goes in as all that is in it.
+    pub async fn create_playlist(&self, name: &str, items: &[String]) -> Result<(), ApiError> {
+        let body = json!({ "Name": name, "Ids": items, "UserId": self.user()? });
+        self.request(Method::POST, "Playlists")?.json(&body).send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn add_to_playlist(&self, id: &str, items: &[String]) -> Result<(), ApiError> {
+        let query = [("ids", items.join(",")), ("userId", self.user()?.to_owned())];
+        let request = self.request(Method::POST, &format!("Playlists/{id}/Items"))?.query(&query);
+        request.send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    /// `entry` is an item's [`Item::playlist_item_id`].
+    pub async fn remove_from_playlist(&self, id: &str, entry: &str) -> Result<(), ApiError> {
+        let request = self.request(Method::DELETE, &format!("Playlists/{id}/Items"))?.query(&[("entryIds", entry)]);
+        request.send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn move_in_playlist(&self, id: &str, entry: &str, to: usize) -> Result<(), ApiError> {
+        self.send(Method::POST, &format!("Playlists/{id}/Items/{entry}/Move/{to}")).await
+    }
+
     /// Everything a person had a part in, newest first. Episodes are left to their series.
     pub async fn titles_with(&self, person: &str) -> Result<Vec<Item>, ApiError> {
         let query = [

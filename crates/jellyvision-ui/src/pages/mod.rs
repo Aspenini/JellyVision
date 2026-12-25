@@ -1,3 +1,4 @@
+pub(crate) mod add_to;
 mod detail;
 mod home;
 mod library;
@@ -41,7 +42,7 @@ pub(crate) fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             };
             let enter = Transition::opacity().combined(Transition::offset(0.0, 10.0));
             let page = page.transition(Transition::asymmetric(enter, Transition::opacity()));
-            root.child(page).child(rail(s, room))
+            root.child(page).child(rail(s, room)).children(s.adding.as_ref().map(|a| add_to::view(s, room, a)))
         }
     };
     match &s.notice {
@@ -75,6 +76,7 @@ fn rail(s: &Ui, room: Room) -> El {
             Some("movies" | "homevideos" | "musicvideos") => &FILM,
             Some("tvshows") => &SERIES,
             Some("boxsets") | None => &FOLDER,
+            Some("playlists") => &PLAYLIST,
             // Music, books, photos and live television aren't for this app.
             _ => return None,
         };

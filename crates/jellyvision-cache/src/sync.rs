@@ -20,6 +20,7 @@ pub fn kinds_for(collection_type: Option<&str>) -> Option<&'static str> {
         Some("movies") => Some("Movie"),
         Some("tvshows") => Some("Series"),
         Some("boxsets") => Some("BoxSet"),
+        Some("playlists") => Some("Playlist"),
         Some("homevideos") => Some("Video"),
         Some("musicvideos") => Some("MusicVideo"),
         None => Some("Movie,Series,Video"),

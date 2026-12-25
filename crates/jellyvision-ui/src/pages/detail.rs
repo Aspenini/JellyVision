@@ -5,7 +5,7 @@ use crate::icons::*;
 use crate::parts::{CAPTION, GAP, Room, Tile, button, choices, empty, facts, picture, round, scenery, shelf};
 use crate::state::{Page, Ui, next_episode};
 use crate::theme::font;
-use jellyvision_core::{Detail, Item, ItemKind, Network};
+use jellyvision_core::{Command, Detail, Item, ItemKind, Network, PlaylistEdit};
 use rune::{Cursor, El, Tx, col, el, row, text};
 
 pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
@@ -40,7 +40,7 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
     if !d.seasons.is_empty() {
         body = body.child(seasons(s, room, d));
     }
-    if matches!(item.kind, ItemKind::BoxSet | ItemKind::Person) {
+    if matches!(item.kind, ItemKind::BoxSet | ItemKind::Person | ItemKind::Playlist) {
         body = body.child(titles(s, room, d));
     }
     let cast: Vec<_> = item.people.iter().filter(|p| p.kind.as_deref() != Some("Writer")).take(20).collect();
@@ -181,7 +181,7 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
                 .on_press(|s: &mut Ui, tx: &mut Tx| s.play_page(None, true, tx)),
         );
     }
-    let (watched, loved): (Item, Item) = (item.clone(), item.clone());
+    let (watched, loved, wanted): (Item, Item, Item) = (item.clone(), item.clone(), item.clone());
     let (played, favorite) = (item.user_data.played, item.user_data.is_favorite);
     out = out.child(
         buttons
@@ -189,6 +189,10 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
                 round(s, "watched", &CHECK, if played { "Mark as unwatched" } else { "Mark as watched" }, played)
                     .on_press(move |s: &mut Ui| s.toggle_played(&watched))
             }))
+            .child(
+                round(s, "add-to-playlist", &PLAYLIST, "Add to a playlist", false)
+                    .on_press(move |s: &mut Ui, tx: &mut Tx| s.add_to_playlist(&wanted, tx)),
+            )
             .child(
                 round(
                     s,
@@ -219,7 +223,7 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
 fn playable(d: &Detail) -> Vec<Item> {
     let all = match d.item.kind {
         ItemKind::Series => &d.episodes,
-        ItemKind::BoxSet => d.titles.as_deref().unwrap_or_default(),
+        ItemKind::BoxSet | ItemKind::Playlist => d.titles.as_deref().unwrap_or_default(),
         _ => return Vec::new(),
     };
     all.iter().filter(|i| i.kind.is_playable()).cloned().collect()
@@ -235,6 +239,10 @@ impl Ui {
     }
 }
 
+fn of(s: &Ui, i: usize) -> Option<&Item> {
+    s.detail.as_ref()?.titles.as_ref()?.get(i)
+}
+
 /// Everything in a collection, or by a person.
 fn titles(s: &Ui, room: Room, d: &Detail) -> El {
     let person = d.item.kind == ItemKind::Person;
@@ -248,13 +256,15 @@ fn titles(s: &Ui, room: Room, d: &Detail) -> El {
     if titles.is_empty() {
         let message = if person {
             empty(s, "Nothing here yet", "None of the films or series on your server list this person.")
+        } else if d.item.kind == ItemKind::Playlist {
+            empty(s, "This playlist is empty", "Add something to it from the page of a film, a series or an episode.")
         } else {
             empty(s, "This collection is empty", "Add something to it on your server and it will show up here.")
         };
         return out.child(row().pl(room.left()).child(message));
     }
-    fn of(s: &Ui, i: usize) -> Option<&Item> {
-        s.detail.as_ref()?.titles.as_ref()?.get(i)
+    if d.item.kind == ItemKind::Playlist {
+        return out.child(tracks(room, titles.len()));
     }
     let (cols, w, h) = room.posters();
     let heading = if person { "Films and series" } else { "In this collection" };
@@ -280,6 +290,133 @@ fn titles(s: &Ui, room: Room, d: &Detail) -> El {
             .virtual_grid_cols(cols)
             .virtual_overscan(0.75, 1.0),
     )
+}
+
+/// What is in a playlist, in its order. Pressing one plays from there on.
+fn tracks(room: Room, count: usize) -> El {
+    let w = room.content();
+    let h = 76.0;
+    col()
+        .key("tracks")
+        .w_full()
+        .pl(room.left())
+        .pr(room.gutter)
+        .virtual_grid(
+            count,
+            (w, h),
+            // One item can be in there twice.
+            |s: &Ui, i| {
+                let entry = of(s, i).map(|x| x.playlist_item_id.as_deref().unwrap_or(&x.id));
+                format!("track-{i}-{}", entry.unwrap_or_default()).into()
+            },
+            move |s: &Ui, i| {
+                let Some(x) = of(s, i) else { return el() };
+                track(s, x, i, count, w, h)
+            },
+        )
+        .virtual_grid_cols(1)
+        .virtual_overscan(0.75, 1.0)
+}
+
+fn track(s: &Ui, x: &Item, i: usize, count: usize, w: f32, h: f32) -> El {
+    let t = &s.theme;
+    let detail = match x.kind {
+        ItemKind::Episode => {
+            [format::episode_number(x), Some(x.name.clone())].into_iter().flatten().collect::<Vec<_>>().join("  ")
+        }
+        _ => x.production_year.map(|y| y.to_string()).unwrap_or_default(),
+    };
+    let still = art::wide_of(x, 107.0 * s.density.get());
+    let time = x.runtime_seconds().map(format::runtime).unwrap_or_default();
+    let line = row()
+        .key(format!("play-track-{i}"))
+        .role("button")
+        .label(format!("Play {}, {detail}", format::title(x)))
+        .h(h - 8.0)
+        .px(4.0)
+        .gap(16.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .items_center()
+        .radius(12.0)
+        .hover(t.text.alpha(0.06))
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut Ui, tx: &mut Tx| s.play_track(i, tx))
+        .child(picture(s, still.as_ref(), 107.0, 60.0, x.kind).clip_rounded(8.0))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(text(format::title(x).to_owned()).font(font::CARD).color(t.text).truncate())
+                .child(text(detail).font(font::META).color(t.faint).truncate()),
+        )
+        .child(text(time).font(font::META).color(t.faint));
+    let mut out = row().w(w).h(h).gap(6.0).items_center().child(line);
+    // Only the server's own list knows the places, so there is no editing without it.
+    if x.playlist_item_id.is_some() {
+        let step = |key: &str, glyph, label: &str, can: bool, to: usize| {
+            let step = round(s, &format!("{key}-{i}"), glyph, label, false).size(38.0, 38.0).fill(t.text.alpha(0.0));
+            if can { step.on_press(move |s: &mut Ui| s.move_track(i, to)) } else { step.disabled(true).opacity(0.25) }
+        };
+        if !room_is_tight(w) {
+            out = out.child(step("track-up", &UP, "Move up", i > 0, i.saturating_sub(1))).child(step(
+                "track-down",
+                &DOWN,
+                "Move down",
+                i + 1 < count,
+                i + 1,
+            ));
+        }
+        out = out.child(
+            round(s, &format!("track-out-{i}"), &CLOSE, "Remove from this playlist", false)
+                .size(38.0, 38.0)
+                .fill(t.text.alpha(0.0))
+                .on_press(move |s: &mut Ui| s.remove_track(i)),
+        );
+    }
+    out
+}
+
+fn room_is_tight(w: f32) -> bool {
+    w < 520.0
+}
+
+impl Ui {
+    fn play_track(&mut self, i: usize, tx: &mut Tx) {
+        let Some(all) = self.detail.as_ref().and_then(|d| d.titles.as_ref()) else { return };
+        // What can't be played is left out, which moves the ones after it.
+        let at = all.iter().take(i).filter(|x| x.kind.is_playable()).count();
+        if all.get(i).is_some_and(|x| x.kind.is_playable()) {
+            let all = all.iter().filter(|x| x.kind.is_playable()).cloned().collect();
+            self.play_all(all, at, false, tx);
+        }
+    }
+
+    /// Shows the change at once; the server's answer follows and has the last word.
+    fn edit_playlist(&mut self, i: usize, edit: impl FnOnce(&mut Vec<Item>, String) -> PlaylistEdit) {
+        let Some(d) = &mut self.detail else { return };
+        let Some(titles) = &mut d.titles else { return };
+        let Some(entry) = titles.get(i).and_then(|x| x.playlist_item_id.clone()) else { return };
+        let edit = edit(titles, entry);
+        self.engine.send(Command::EditPlaylist { id: d.item.id.clone(), edit });
+    }
+
+    fn move_track(&mut self, i: usize, to: usize) {
+        self.edit_playlist(i, |all, entry| {
+            let item = all.remove(i);
+            all.insert(to.min(all.len()), item);
+            PlaylistEdit::Move { entry, to }
+        });
+    }
+
+    fn remove_track(&mut self, i: usize) {
+        self.edit_playlist(i, |all, entry| {
+            all.remove(i);
+            PlaylistEdit::Remove(entry)
+        });
+    }
 }
 
 fn seasons(s: &Ui, room: Room, d: &Detail) -> El {
