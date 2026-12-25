@@ -35,7 +35,11 @@ pub async fn blocking<T: Send + 'static>(
     let store = store.clone();
     match tokio::task::spawn_blocking(move || f(&store)).await {
         Ok(result) => result,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            // The program is closing, and this task is about to be dropped as well.
+            Err(_) => std::future::pending().await,
+        },
     }
 }
 

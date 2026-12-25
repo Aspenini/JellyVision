@@ -408,6 +408,9 @@ struct Shared {
     syncing: watch::Sender<bool>,
     refresh: Notify,
     expired: Notify,
+    /// Held from reading watched state out of the store until the interface has been told, or
+    /// something read before a change could be told after it, and undo it on screen.
+    telling: tokio::sync::Mutex<()>,
 }
 
 impl Core {
@@ -483,6 +486,7 @@ impl Core {
             syncing: watch::Sender::new(false),
             refresh: Notify::new(),
             expired: Notify::new(),
+            telling: tokio::sync::Mutex::default(),
         });
         let (mut sync, mut art) = (Slot::default(), Slot::default());
         sync.run(shared.clone().keep_in_sync());
@@ -759,10 +763,12 @@ impl Shared {
     // ---- Pages: cached first, then the server's word ----
 
     async fn home(&self) {
+        let order = self.telling.lock().await;
         let cached = self.home_from_cache().await;
         if !cached.is_empty() {
             self.out.send(Event::Home(cached.clone()));
         }
+        drop(order);
         let (views, resume, next) =
             tokio::join!(self.client.views(), self.client.resume(ROW), self.client.next_up(ROW));
         if let Some(items) = self.heard(resume) {
@@ -785,6 +791,7 @@ impl Shared {
                 }
             }
         }
+        let _order = self.telling.lock().await;
         let fresh = self.home_from_cache().await;
         if fresh != cached || cached.is_empty() {
             self.out.send(Event::Home(fresh));
@@ -841,10 +848,12 @@ impl Shared {
     }
 
     async fn detail(&self, id: String) {
+        let order = self.telling.lock().await;
         let cached = self.detail_from_cache(&id).await;
         if let Some(detail) = &cached {
             self.out.send(Event::Detail(Box::new(detail.clone())));
         }
+        drop(order);
         let item = match self.client.item(&id).await {
             Ok(item) => item,
             Err(e) => {
@@ -894,6 +903,7 @@ impl Shared {
                 .await;
             }
         }
+        let _order = self.telling.lock().await;
         let fresh = self.detail_from_cache(&id).await;
         if let Some(detail) = fresh.filter(|f| cached.as_ref() != Some(f)) {
             self.out.send(Event::Detail(Box::new(detail)));
@@ -944,6 +954,7 @@ impl Shared {
     /// Shows the change at once and tells the server when it can hear it.
     async fn mark(&self, id: String, mark: PendingMark, on: bool) {
         let item = id.clone();
+        let order = self.telling.lock().await;
         let changed = self
             .db(move |s| {
                 s.queue_mark(&item, mark, on)?;
@@ -965,6 +976,7 @@ impl Shared {
             self.out.send(Event::UserData { id, data: item.user_data });
             self.library_version.send_modify(|v| *v += 1);
         }
+        drop(order);
         self.send_marks().await;
     }
 
@@ -1128,6 +1140,7 @@ impl Shared {
         let id = p.item.id.clone();
         let keep = async |data: UserData| {
             let (item, stored) = (id.clone(), data.clone());
+            let _order = self.telling.lock().await;
             self.db(move |s| s.update_user_data(&item, |d| *d = stored)).await;
             self.out.send(Event::UserData { id: id.clone(), data });
             self.library_version.send_modify(|v| *v += 1);

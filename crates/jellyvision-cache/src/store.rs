@@ -3,6 +3,7 @@ use jellyvision_api::{Item, ItemKind, UserData};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Bump when a table changes shape. The store is only a cache, so an old one is rebuilt rather
 /// than migrated.
@@ -107,7 +108,12 @@ impl PendingMark {
 pub struct Store {
     write: Mutex<Connection>,
     read: Mutex<Connection>,
+    /// Marks the server has just taken. Answers it gave before can still arrive.
+    sent: Mutex<Vec<(Instant, String, PendingMark, bool)>>,
 }
+
+/// How long an answer from the server can take, so how long a mark beats what it says.
+const SETTLING: Duration = Duration::from_secs(15);
 
 fn open(path: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open(path)?;
@@ -136,7 +142,7 @@ impl Store {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
-        Ok(Self { read: Mutex::new(open(path)?), write: Mutex::new(write) })
+        Ok(Self { read: Mutex::new(open(path)?), write: Mutex::new(write), sent: Mutex::default() })
     }
 
     fn reader(&self) -> MutexGuard<'_, Connection> {
@@ -150,6 +156,16 @@ impl Store {
     /// Stores `items`, replacing older copies. `library` is the library they were listed in; an
     /// item that arrives without one (from a home row, say) keeps the library it is known by.
     pub fn put(&self, items: &[Item], library: Option<&str>) -> Result<(), CacheError> {
+        let marks = self.fresh_marks()?;
+        self.write(items, library, &marks)
+    }
+
+    fn write(
+        &self,
+        items: &[Item],
+        library: Option<&str>,
+        marks: &[(String, PendingMark, bool)],
+    ) -> Result<(), CacheError> {
         let mut db = self.writer();
         let tx = db.transaction()?;
         {
@@ -179,7 +195,13 @@ impl Store {
                     Some((row, json)) => Some((row, serde_json::from_str::<Item>(&json)?)),
                     None => None,
                 };
-                let merged = keep_details(item, before.as_ref().map(|(_, i)| i));
+                let mut merged = keep_details(item, before.as_ref().map(|(_, i)| i));
+                for (_, mark, on) in marks.iter().filter(|m| m.0 == item.id) {
+                    match mark {
+                        PendingMark::Favorite => merged.user_data.is_favorite = *on,
+                        PendingMark::Played => merged.user_data.played = *on,
+                    }
+                }
                 let (season, episode) = numbers(&merged);
                 let rowid: i64 = put.query_row(
                     params![
@@ -354,7 +376,7 @@ impl Store {
     pub fn update_user_data(&self, id: &str, change: impl FnOnce(&mut UserData)) -> Result<Option<Item>, CacheError> {
         let Some(mut item) = self.item(id)? else { return Ok(None) };
         change(&mut item.user_data);
-        self.put(std::slice::from_ref(&item), None)?;
+        self.write(std::slice::from_ref(&item), None, &[])?;
         Ok(Some(item))
     }
 
@@ -380,12 +402,24 @@ impl Store {
         Ok(marks)
     }
 
+    /// What the user has marked that an answer from the server may not know of yet.
+    fn fresh_marks(&self) -> Result<Vec<(String, PendingMark, bool)>, CacheError> {
+        let mut sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        sent.retain(|s| s.0.elapsed() < SETTLING);
+        let mut marks: Vec<_> = sent.iter().map(|s| (s.1.clone(), s.2, s.3)).collect();
+        // Last, as they are newer.
+        marks.extend(self.queued_marks()?);
+        Ok(marks)
+    }
+
     /// Drops a sent mark, unless the user changed it again while it was on its way.
     pub fn unqueue_mark(&self, item: &str, mark: PendingMark, value: bool) -> Result<(), CacheError> {
         self.writer().execute(
             "DELETE FROM marks WHERE item = ?1 AND mark = ?2 AND value = ?3",
             params![item, mark.as_str(), value],
         )?;
+        let mut sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        sent.push((Instant::now(), item.into(), mark, value));
         Ok(())
     }
 }
@@ -469,6 +503,23 @@ mod tests {
 
     fn names(items: &[Item]) -> Vec<&str> {
         items.iter().map(|i| i.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_mark_outlasts_answers_from_before_it() {
+        let (_dir, s) = store();
+        let old = item("1", "Alien");
+        let loved = || s.item("1").unwrap().unwrap().user_data.is_favorite;
+        s.put(std::slice::from_ref(&old), None).unwrap();
+        s.queue_mark("1", PendingMark::Favorite, true).unwrap();
+        s.put(std::slice::from_ref(&old), None).unwrap();
+        assert!(loved(), "not sent yet");
+        s.unqueue_mark("1", PendingMark::Favorite, true).unwrap();
+        s.put(std::slice::from_ref(&old), None).unwrap();
+        assert!(loved(), "sent, but this answer is older");
+        s.queue_mark("1", PendingMark::Favorite, false).unwrap();
+        s.put(std::slice::from_ref(&old), None).unwrap();
+        assert!(!loved(), "the last word counts");
     }
 
     #[test]

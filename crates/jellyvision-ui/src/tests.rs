@@ -334,7 +334,10 @@ fn search_finds_while_typing_and_the_heart_sticks() {
     t.until("the field", |t| t.focus() == "search-field");
     t.type_text("silent harb");
     t.until("the film", |t| {
-        t.rt.state.results.as_ref().is_some_and(|r| r.query == "silent harb" && r.items[0].name == "Silent Harbour")
+        t.rt.state
+            .results
+            .as_ref()
+            .is_some_and(|r| r.query == "silent harb" && r.items.first().is_some_and(|i| i.name == "Silent Harbour"))
     });
     t.pass(0.2);
     let hit = format!("result:{}", t.rt.state.results.as_ref().unwrap().items[0].id);
