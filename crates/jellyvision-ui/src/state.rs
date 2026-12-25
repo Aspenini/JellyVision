@@ -3,6 +3,7 @@ use crate::desk::Cover;
 use crate::pages::add_to::Adding;
 use crate::pages::live::LiveTv;
 use crate::queue::Queue;
+use crate::remote::Casting;
 use crate::theme::{Theme, theme};
 use crate::video::Video;
 use crate::watch::Watching;
@@ -135,6 +136,7 @@ pub struct Ui {
     pub(crate) devices: Arc<[Device]>,
     /// The open "Add to a playlist" dialog.
     pub(crate) adding: Option<Adding>,
+    pub(crate) casting: Option<Casting>,
     pub(crate) notice: Option<(String, f64)>,
     /// Brightness of the scenery behind a page, dimmed as the page scrolls over it.
     pub(crate) scenery: Live<f32>,
@@ -185,6 +187,7 @@ impl Ui {
             fitted: None,
             devices: Arc::new([]),
             adding: None,
+            casting: None,
             notice: None,
             scenery: Live::new(1.0),
             clock: 0.0,
@@ -207,6 +210,7 @@ impl Ui {
         changed |= self.follow_playback(tx);
         self.fit_screen();
         changed |= self.follow_live(tx);
+        self.follow_casting(tx);
         changed |= self.follow_system_controls(tx);
         if !self.player_in_front()
             && *self.page() == Page::Settings
@@ -271,6 +275,8 @@ impl Ui {
                 self.shelf = None;
                 self.views.clear();
                 self.live = LiveTv::default();
+                self.adding = None;
+                self.casting = None;
                 self.detail = None;
                 self.results = None;
                 self.scrolls.borrow_mut().clear();
@@ -352,6 +358,20 @@ impl Ui {
                 let seconds = jellyvision_core::api::ticks_to_seconds;
                 w.lyrics = lines.into_iter().map(|l| (l.start.map(seconds), l.text)).collect();
             }
+            Event::PlayThese { items, at, start, how } => {
+                if self.stage == Stage::Browsing {
+                    self.play_these(items, at, start, how, tx);
+                }
+            }
+            Event::Order(order) => {
+                if self.stage == Stage::Browsing {
+                    self.obey(order, tx);
+                }
+            }
+            Event::Devices(all) => match &mut self.casting {
+                Some(c) => c.devices = Some(all),
+                None => return false,
+            },
             event @ (Event::Guide(_)
             | Event::Recordings(_)
             | Event::Schedule { .. }

@@ -236,6 +236,11 @@ fn playing_goes_through_the_relay_and_the_place_is_kept() {
         time: 600.0,
         paused: false,
         muted: false,
+        volume: 80.0,
+        audio: Some(1),
+        subtitle: None,
+        repeat: api::Repeating::None,
+        shuffled: false,
     }));
     app.wait("the new place", |e| {
         matches!(e, Event::UserData { data, .. } if data.playback_position_ticks == 6_000_000_000).then_some(())
@@ -252,7 +257,20 @@ fn playing_goes_through_the_relay_and_the_place_is_kept() {
     assert!(p.url.contains("master.m3u8"));
 
     // Closing the app while something plays: progress, stop, gone.
-    let tick = |kind, time| Command::Report(Tick { playback: p.clone(), kind, time, paused: false, muted: false });
+    let tick = |kind, time| {
+        Command::Report(Tick {
+            playback: p.clone(),
+            kind,
+            time,
+            paused: false,
+            muted: false,
+            volume: 80.0,
+            audio: Some(1),
+            subtitle: None,
+            repeat: api::Repeating::None,
+            shuffled: false,
+        })
+    };
     app.engine.send(tick(TickKind::Progress, 700.0));
     app.engine.send(tick(TickKind::Stop, 720.0));
     let start = Instant::now();

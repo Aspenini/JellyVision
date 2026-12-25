@@ -253,6 +253,7 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
         );
     }
     let (watched, loved, wanted): (Item, Item, Item) = (item.clone(), item.clone(), item.clone());
+    let there = target.cloned().unwrap_or_else(|| item.clone());
     let (played, favorite) = (item.user_data.played, item.user_data.is_favorite);
     out = out.child(
         buttons
@@ -263,6 +264,10 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
             .children((!matches!(item.kind, ItemKind::Person | ItemKind::Playlist)).then(|| {
                 round(s, "add-to-playlist", &PLAYLIST, "Add to a playlist", false)
                     .on_press(move |s: &mut Ui, tx: &mut Tx| s.add_to_playlist(&wanted, tx))
+            }))
+            .children((item.kind != ItemKind::Person).then(|| {
+                round(s, "cast", &CAST, "Play on another device", false)
+                    .on_press(move |s: &mut Ui, tx: &mut Tx| s.cast(Some(there.clone()), tx))
             }))
             .child(
                 round(

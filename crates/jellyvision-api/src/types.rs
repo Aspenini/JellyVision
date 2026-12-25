@@ -494,6 +494,39 @@ pub struct PlaybackReport {
     pub subtitle_stream_index: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_stream_id: Option<String>,
+    pub volume_level: i32,
+    /// See [`crate::Repeating::as_str`].
+    pub repeat_mode: &'static str,
+    pub playback_order: &'static str,
+}
+
+/// Another device that is signed in and takes orders.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Session {
+    #[serde(deserialize_with = "or_default")]
+    pub id: String,
+    pub user_name: Option<String>,
+    /// The app it runs.
+    pub client: Option<String>,
+    #[serde(deserialize_with = "or_default")]
+    pub device_name: String,
+    #[serde(deserialize_with = "or_default")]
+    pub device_id: String,
+    pub now_playing_item: Option<Item>,
+    #[serde(deserialize_with = "or_default")]
+    pub play_state: PlayState,
+    #[serde(deserialize_with = "or_default")]
+    pub supports_remote_control: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct PlayState {
+    pub position_ticks: Option<i64>,
+    #[serde(deserialize_with = "or_default")]
+    pub is_paused: bool,
+    pub volume_level: Option<i32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

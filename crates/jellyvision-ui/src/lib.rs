@@ -12,6 +12,7 @@ mod icons;
 mod pages;
 mod parts;
 mod queue;
+mod remote;
 mod state;
 #[cfg(test)]
 mod tests;

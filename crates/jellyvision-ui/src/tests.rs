@@ -910,6 +910,63 @@ fn channels_can_be_watched_looked_up_and_recorded() {
 }
 
 #[test]
+fn another_device_can_take_over_and_be_told_what_to_do() {
+    use jellyvision_testserver::json;
+    let mut t = Test::home();
+    // The line to the server is up a moment after signing in.
+    t.until("the line", |t| t.server.call("Other", json!(null)) == 1);
+    t.until("the announcement", |t| !t.server.posted("/Sessions/Capabilities/Full").is_empty());
+    let watched = |t: &Test| t.rt.state.watching.as_ref().filter(|w| w.playback.is_some()).map(|w| w.id.clone());
+    t.server.call(
+        "Play",
+        json!({ "ItemIds": ["movie00004", "movie00009"], "PlayCommand": "PlayNow", "StartPositionTicks": 600_000_000 }),
+    );
+    t.until("the film", |t| watched(t).as_deref() == Some("movie00004"));
+    t.until("the start", |t| t.player.did_last(9).contains(&"load at 60".to_owned()));
+    let general = |t: &Test, name: &str, arguments: jellyvision_testserver::Value| {
+        t.server.call("GeneralCommand", json!({ "Name": name, "Arguments": arguments }));
+    };
+    general(&t, "SetVolume", json!({ "Volume": "35" }));
+    general(&t, "SetAudioStreamIndex", json!({ "Index": "2" }));
+    t.until("the German sound", |t| t.player.did_last(9).contains(&"select Audio Some(2)".to_owned()));
+    t.until("a report of both", |t| {
+        let told = t.server.posted("/Sessions/Playing/Progress");
+        told.last().is_some_and(|r| r["VolumeLevel"] == 35 && r["AudioStreamIndex"] == 2)
+    });
+    t.server.call("Playstate", json!({ "Command": "Pause" }));
+    t.until("the pause", |t| t.rt.state.watching.as_ref().unwrap().status.paused);
+    t.server.call("Play", json!({ "ItemIds": ["movie00007"], "PlayCommand": "PlayNext" }));
+    t.until("one more", |t| t.rt.state.queue.as_ref().is_some_and(|q| q.items.len() == 3));
+    t.server.call("Playstate", json!({ "Command": "NextTrack" }));
+    t.until("the one put in between", |t| watched(t).as_deref() == Some("movie00007"));
+    t.server.call("Playstate", json!({ "Command": "Stop" }));
+    t.until("the end", |t| t.rt.state.watching.is_none());
+    general(&t, "DisplayMessage", json!({ "Header": "Kitchen", "Text": "Dinner" }));
+    t.until("the message", |t| t.says("Kitchen: Dinner"));
+    // Watched elsewhere.
+    general(&t, "DisplayContent", json!({ "ItemId": "movie00011" }));
+    t.until("the page", |t| *t.rt.state.page() == Page::Detail("movie00011".into()) && t.has("watched"));
+    let data = json!([{ "ItemId": "movie00011", "Played": true }]);
+    t.server.call("UserDataChanged", json!({ "UserId": "user1", "UserDataList": data }));
+    t.until("the mark", |t| t.rt.state.detail.as_ref().is_some_and(|d| d.item.user_data.played));
+
+    // The other way round.
+    t.click("cast");
+    t.until("the television", |t| t.has("cast-play-session-tv"));
+    t.click("cast-play-session-tv");
+    t.until("it to play there", |t| t.has("cast-toggle-session-tv"));
+    t.click("cast-toggle-session-tv");
+    t.until("the pause there", |t| {
+        let c = t.rt.state.casting.as_ref().unwrap();
+        c.devices.as_ref().unwrap()[0].play_state.is_paused
+    });
+    t.click("cast-louder-session-tv");
+    t.until("70 percent", |t| t.says("70 %"));
+    t.press(Key::Escape);
+    assert!(!t.has("cast-close"));
+}
+
+#[test]
 fn chapters_can_be_picked_and_stepped_through() {
     let mut t = Test::home();
     t.play_next_up();

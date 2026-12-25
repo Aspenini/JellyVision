@@ -2,6 +2,7 @@
 
 use crate::queue::Repeat;
 use crate::state::Ui;
+use jellyvision_core::api::Repeating;
 use jellyvision_core::{Command, Item, ItemKind, Offer, Playback, Tick, TickKind, Want};
 use jellyvision_player::{Media, Phase, Status, SubtitleFile, Track, TrackKind};
 use rune::{Key, KeyEvent, MediaKey, Tx};
@@ -12,6 +13,8 @@ use std::time::Duration;
 const CONTROLS: f64 = 3.2;
 /// Seconds between progress reports.
 const REPORT: f64 = 10.0;
+/// Seconds until a change of volume and such is worth a report of its own.
+const SETTLED: f64 = 1.0;
 /// Seconds before the end from which the next episode is offered, when the credits aren't marked.
 const NEAR_END: f64 = 25.0;
 
@@ -42,6 +45,18 @@ pub(crate) enum Pick {
     Server(i32),
 }
 
+/// What other devices show about playback here, besides the time.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Told {
+    paused: bool,
+    muted: bool,
+    volume: i32,
+    audio: Option<i32>,
+    subtitle: Option<i32>,
+    repeat: Repeating,
+    shuffled: bool,
+}
+
 /// A line of a song, and the second it is sung at if that is known.
 pub(crate) type Words = Vec<(Option<f64>, String)>;
 
@@ -67,7 +82,9 @@ pub(crate) struct Watching {
     pub controls: bool,
     controls_until: f64,
     reported: Option<f64>,
-    reported_pause: bool,
+    told: Told,
+    /// Where another device wants it to start.
+    pub start_at: Option<f64>,
     skipped_intro: bool,
     /// The original wouldn't play, so the server is converting it.
     pub converting: bool,
@@ -97,7 +114,8 @@ impl Watching {
             controls: true,
             controls_until: clock + CONTROLS,
             reported: None,
-            reported_pause: false,
+            told: Told::default(),
+            start_at: None,
             skipped_intro: false,
             converting: false,
             switching: false,
@@ -140,6 +158,40 @@ impl Watching {
         let track = self.status.tracks.iter().find(|t| t.kind == TrackKind::Subtitle && t.id == track)?;
         let file = track.file.as_deref()?;
         self.playback.as_ref()?.subtitles.iter().find(|s| s.url == file).map(|s| s.stream)
+    }
+
+    /// Which stream of the original each of the choices is. The player numbers those inside a file
+    /// by kind, in the order they are in.
+    fn numbered(&self, kind: TrackKind) -> Vec<(i32, Choice)> {
+        let name = if kind == TrackKind::Audio { "Audio" } else { "Subtitle" };
+        let Some(p) = &self.playback else { return Vec::new() };
+        let source = p.item.media_sources.iter().find(|s| s.id == p.source).or(p.item.media_sources.first());
+        let inside: Vec<i32> = source
+            .into_iter()
+            .flat_map(|s| &s.media_streams)
+            .filter(|s| s.kind == name && !s.is_external)
+            .map(|s| s.index)
+            .collect();
+        let own = |track: i64| self.status.tracks.iter().any(|t| t.kind == kind && t.id == track && t.file.is_none());
+        let mut nth = 0;
+        let mut out = Vec::new();
+        for c in self.choices(kind) {
+            let stream = match c.pick {
+                Pick::Server(stream) => Some(stream),
+                Pick::Player(track) if own(track) => {
+                    nth += 1;
+                    inside.get(nth - 1).copied()
+                }
+                Pick::Player(track) => self.stream_of(track),
+                Pick::None => None,
+            };
+            out.extend(stream.map(|s| (s, c)));
+        }
+        out
+    }
+
+    fn chosen(&self, kind: TrackKind) -> Option<i32> {
+        self.numbered(kind).into_iter().find(|(_, c)| c.selected).map(|(n, _)| n)
     }
 
     /// The sound and subtitles of a converted video as they are now, by their streams.
@@ -276,6 +328,20 @@ impl Ui {
         }
     }
 
+    /// The same by the number a stream has in the original. Without one, subtitles are off.
+    pub(crate) fn pick_stream(&mut self, kind: TrackKind, stream: Option<i32>) {
+        let Some(w) = &self.watching else { return };
+        match stream {
+            None => self.pick(kind, Pick::None),
+            Some(stream) => {
+                let found = w.numbered(kind).into_iter().find(|(n, _)| *n == stream);
+                if let Some((_, choice)) = found {
+                    self.pick(kind, choice.pick);
+                }
+            }
+        }
+    }
+
     pub(crate) fn on_playable(&mut self, playback: Arc<Playback>) -> bool {
         // Closed again, or something else was started, while the server was thinking.
         let Some(w) = self.watching.as_mut().filter(|w| w.id == playback.item.id) else {
@@ -284,7 +350,11 @@ impl Ui {
         };
         let switched = std::mem::take(&mut w.switching);
         // A retry carries on from where the first attempt broke off, and so does another version.
-        let start = if switched || w.converting && w.status.time > 0.0 { w.status.time } else { playback.start };
+        let start = if switched || w.converting && w.status.time > 0.0 {
+            w.status.time
+        } else {
+            w.start_at.unwrap_or(playback.start)
+        };
         self.video.load(Media {
             url: playback.url.clone(),
             start,
@@ -394,19 +464,38 @@ impl Ui {
 
         match w.status.phase.clone() {
             Phase::Playing => {
-                let (time, paused) = (w.status.time, w.status.paused);
+                let time = w.status.time;
+                let told = Told {
+                    paused: w.status.paused,
+                    muted: w.status.muted,
+                    volume: self.config.volume.round() as i32,
+                    audio: w.chosen(TrackKind::Audio),
+                    subtitle: w.chosen(TrackKind::Subtitle),
+                    repeat: self.queue.as_ref().map_or(Repeating::None, |q| match q.repeat {
+                        Repeat::Off => Repeating::None,
+                        Repeat::All => Repeating::All,
+                        Repeat::One => Repeating::One,
+                    }),
+                    shuffled: self.queue.as_ref().is_some_and(|q| q.is_shuffled()),
+                };
+                // A dragged slider would tell the server about every step.
+                let news = told.paused != w.told.paused
+                    || told != w.told && w.reported.is_some_and(|at| clock - at >= SETTLED);
+                if told != w.told && !news {
+                    tx.wake_after(Duration::from_secs_f64(SETTLED));
+                }
                 if let Some(end) = w.intro_end().filter(|_| self.config.skip_intros && !w.skipped_intro) {
                     w.skipped_intro = true;
                     self.video.with(|p| p.seek(end, true));
                 }
                 let kind = match w.reported {
                     None => Some(TickKind::Start),
-                    Some(at) if clock - at >= REPORT || w.reported_pause != paused => Some(TickKind::Progress),
+                    Some(at) if clock - at >= REPORT || news => Some(TickKind::Progress),
                     Some(_) => None,
                 };
                 if let Some(kind) = kind.filter(|_| time > 0.0 || w.reported.is_none()) {
                     w.reported = Some(clock);
-                    w.reported_pause = paused;
+                    w.told = told;
                     self.report(kind);
                 }
             }
@@ -455,8 +544,19 @@ impl Ui {
     fn report(&self, kind: TickKind) {
         let Some(w) = &self.watching else { return };
         let Some(playback) = w.playback.clone() else { return };
-        let (time, paused, muted) = (w.status.time, w.status.paused, w.status.muted);
-        self.engine.send(Command::Report(Tick { playback, kind, time, paused, muted }));
+        let Told { audio, subtitle, repeat, shuffled, .. } = w.told;
+        self.engine.send(Command::Report(Tick {
+            playback,
+            kind,
+            time: w.status.time,
+            paused: w.status.paused,
+            muted: w.status.muted,
+            volume: self.config.volume,
+            audio,
+            subtitle,
+            repeat,
+            shuffled,
+        }));
     }
 
     pub(crate) fn report_stop(&mut self) {

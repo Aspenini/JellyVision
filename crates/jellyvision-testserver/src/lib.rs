@@ -8,12 +8,12 @@
 mod paint;
 mod video;
 
-use serde_json::{Value, json};
+pub use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 pub const TOKEN: &str = "test-token";
 const MOVIES: &str = "library-movies";
@@ -45,6 +45,10 @@ struct State {
     entries: AtomicUsize,
     /// What is to be recorded: a programme's id, or for a series one of its programmes'.
     timers: Mutex<Vec<(bool, Value)>>,
+    /// Those listening on a socket.
+    lines: Mutex<Vec<mpsc::Sender<String>>>,
+    /// Another device somebody could control.
+    television: Mutex<Value>,
 }
 
 #[derive(Default)]
@@ -79,6 +83,11 @@ impl Server {
             playlists: Mutex::default(),
             entries: AtomicUsize::new(0),
             timers: Mutex::default(),
+            lines: Mutex::default(),
+            television: Mutex::new(json!({
+                "Id": "session-tv", "UserName": "demo", "Client": "Jellyfin Android TV", "DeviceName": "Bedroom", "DeviceId": "tv",
+                "SupportsRemoteControl": true, "PlayState": { "IsPaused": false, "VolumeLevel": 60 },
+            })),
         });
         let first = ["movie00005", "series001s1e2", "movie00011", "movie00005"];
         state.new_playlist("Rainy Sundays", &first.map(str::to_owned));
@@ -107,6 +116,14 @@ impl Server {
 
     pub fn remove(&self, id: &str) {
         self.state.items.lock().unwrap().retain(|i| i["Id"] != id);
+    }
+
+    /// Says something to everybody on a socket. Returns how many that were.
+    pub fn call(&self, kind: &str, data: Value) -> usize {
+        let text = json!({ "MessageType": kind, "Data": data }).to_string();
+        let mut lines = self.state.lines.lock().unwrap();
+        lines.retain(|l| l.send(text.clone()).is_ok());
+        lines.len()
     }
 
     pub fn is_favorite(&self, id: &str) -> bool {
@@ -179,6 +196,9 @@ fn serve(mut stream: TcpStream, state: &State) -> std::io::Result<()> {
     if !allowed || wrong {
         return reply(&mut stream, "401 Unauthorized", "text/plain", b"");
     }
+    if request.path == "/socket" {
+        return listen(stream, state, &request);
+    }
     if request.path.contains("/Subtitles/") {
         let words = b"1\n00:00:00,000 --> 02:00:00,000\nThe sea keeps its own time.\n";
         return reply(&mut stream, "200 OK", "text/plain", words);
@@ -212,6 +232,34 @@ fn serve(mut stream: TcpStream, state: &State) -> std::io::Result<()> {
         Some(answer) => reply(&mut stream, "200 OK", "application/json", answer.to_string().as_bytes()),
         None => reply(&mut stream, "404 Not Found", "text/plain", b""),
     }
+}
+
+/// Holds a socket open, passing on what is to be said on it.
+fn listen(mut stream: TcpStream, state: &State, request: &Request) -> std::io::Result<()> {
+    use tungstenite::{Message, WebSocket, handshake::derive_accept_key, protocol::Role};
+    let key = request.headers.get("sec-websocket-key").map(String::as_str).unwrap_or_default();
+    let accept = derive_accept_key(key.as_bytes());
+    let head = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.set_read_timeout(Some(std::time::Duration::from_millis(10)))?;
+    let mut socket = WebSocket::from_raw_socket(stream, Role::Server, None);
+    let (line, said) = mpsc::channel();
+    let _ = line.send(json!({ "MessageType": "ForceKeepAlive", "Data": 60 }).to_string());
+    state.lines.lock().unwrap().push(line);
+    while state.online.load(Ordering::SeqCst) {
+        for text in said.try_iter() {
+            socket.send(Message::text(text)).map_err(std::io::Error::other)?;
+        }
+        match socket.read() {
+            Ok(Message::Text(text)) => state.log.lock().unwrap().push(format!("SOCKET {text}")),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(())
 }
 
 fn reply(stream: &mut TcpStream, status: &str, kind: &str, body: &[u8]) -> std::io::Result<()> {
@@ -450,6 +498,28 @@ impl State {
                 drop(marks);
                 self.pick(|i| i["Id"] == *id).pop()?["UserData"].clone()
             }
+            ("GET", ["Sessions"]) => json!([self.television.lock().unwrap().clone()]),
+            ("POST", ["Sessions", "session-tv", rest @ ..]) => {
+                let mut tv = self.television.lock().unwrap();
+                match rest {
+                    ["Playing"] => {
+                        let id = r.query.get("itemIds")?;
+                        let ticks = r.query.get("startPositionTicks").and_then(|t| t.parse::<i64>().ok());
+                        tv["NowPlayingItem"] = self.pick(|i| i["Id"] == *id).pop()?;
+                        tv["PlayState"]["PositionTicks"] = json!(ticks);
+                    }
+                    ["Playing", "PlayPause"] => {
+                        tv["PlayState"]["IsPaused"] = json!(tv["PlayState"]["IsPaused"] != true);
+                    }
+                    ["Playing", "Stop"] => tv["NowPlayingItem"] = Value::Null,
+                    ["Command"] => {
+                        tv["PlayState"]["VolumeLevel"] =
+                            json!(r.body["Arguments"]["Volume"].as_str()?.parse::<i32>().ok()?)
+                    }
+                    _ => {}
+                }
+                Value::Null
+            }
             ("POST", ["Sessions", "Playing", "Stopped"]) => {
                 let position = r.body["PositionTicks"].as_i64().unwrap_or(0);
                 self.marks.lock().unwrap().positions.insert(text(&r.body["ItemId"]), position);
@@ -527,6 +597,9 @@ impl State {
         let playlists = r.query.get("includeItemTypes").is_some_and(|k| k == "Playlist");
         if !playlists && r.query.contains_key("minDateLastSaved") || r.query.contains_key("minDateLastSavedForUser") {
             return page(Vec::new());
+        }
+        if let Some(ids) = r.query.get("ids") {
+            return page(self.pick(|i| ids.split(',').any(|id| i["Id"] == id)));
         }
         let parent = r.query.get("parentId").map_or("", String::as_str);
         if let Some(collection) = self.pick(|i| i["Type"] == "BoxSet" && i["Id"] == parent).pop() {

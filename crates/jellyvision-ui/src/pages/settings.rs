@@ -1,4 +1,5 @@
 use super::scroller;
+use crate::icons::CAST;
 use crate::parts::{Room, button, choices, toggles};
 use crate::state::{Page, Ui};
 use crate::theme::{THEMES, font};
@@ -195,6 +196,14 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
                 s.configure(|c| c.artwork_limit_mb = v)
             }),
         ));
+    if s.account.is_some() {
+        body = body.child(heading("Other devices")).child(line(
+            "Control them from here",
+            "Those that have Jellyfin open, signed in to the same server.",
+            button(s, "cast-open", Some(&CAST), "Other devices", false)
+                .on_press(|s: &mut Ui, tx: &mut Tx| s.cast(None, tx)),
+        ));
+    }
     if let Some(a) = &s.account {
         body = body.child(heading("Account")).child(line(
             &format!("{} on {}", a.user_name, a.server_name),

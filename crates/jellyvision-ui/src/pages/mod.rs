@@ -57,6 +57,7 @@ pub(crate) fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 .children(bar)
                 .children(s.adding.as_ref().map(|a| add_to::view(s, room, a)))
                 .children(live::open_dialog(s, room))
+                .children(s.casting.as_ref().map(|c| crate::remote::dialog(s, room, c)))
         }
     };
     match &s.notice {

@@ -4,7 +4,8 @@ use crate::{Account, Config, Dirs, Quality, SecretStore};
 use bytes::Bytes;
 use jellyvision_api::{
     ApiError, AuthResult, Client, Device, ImageRef, Item, ItemKind, LyricLine, MediaSegment, MediaSource, MediaStream,
-    PlayMethod, PlaybackReport, Streams, Timer, UserData, moment, normalize_server_url, seconds_to_ticks, stamp,
+    News, Order, PlayHow, PlayMethod, PlaybackReport, Repeating, Socket, Streams, Timer, UserData, moment,
+    normalize_server_url, seconds_to_ticks, stamp,
 };
 use jellyvision_cache::{Artwork, CacheError, Card, Facets, PendingMark, Store, View, sync};
 use std::collections::{HashMap, HashSet};
@@ -13,6 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc::UnboundedReceiver, mpsc::UnboundedSender, watch};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
 
 /// Pictures downloaded at once. More only makes each one slower.
 const DOWNLOADS: usize = 6;
@@ -64,6 +66,13 @@ pub enum Command {
     Gather(Gather),
     /// Asks for [`Event::Lyrics`] of a song.
     Lyrics(String),
+    /// Asks for [`Event::Devices`].
+    Devices,
+    /// Tells another device what to do.
+    Steer {
+        session: String,
+        what: Steer,
+    },
     /// Asks for [`Event::Guide`], for a span between two times.
     Guide {
         from: i64,
@@ -102,6 +111,18 @@ pub enum Gather {
     By(String),
     /// Songs that go well with it.
     Mix(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Steer {
+    /// Something, from a place in it in seconds.
+    Play(String, f64),
+    PlayPause,
+    Stop,
+    Next,
+    Previous,
+    /// From 0 to 100.
+    Volume(i32),
 }
 
 /// Changes to what gets recorded.
@@ -194,6 +215,13 @@ pub struct Tick {
     pub time: f64,
     pub paused: bool,
     pub muted: bool,
+    /// From 0 to 100.
+    pub volume: f64,
+    /// Streams of the original.
+    pub audio: Option<i32>,
+    pub subtitle: Option<i32>,
+    pub repeat: Repeating,
+    pub shuffled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -347,6 +375,16 @@ pub enum Event {
     Lyrics {
         song: String,
         lines: Vec<LyricLine>,
+    },
+    /// Other devices that take orders from this user.
+    Devices(Vec<jellyvision_api::Session>),
+    /// Another device wants something done here. Playing comes as [`Event::PlayThese`].
+    Order(Order),
+    PlayThese {
+        items: Vec<Item>,
+        at: usize,
+        start: f64,
+        how: PlayHow,
     },
     Guide(Guide),
     Recordings(Vec<Item>),
@@ -519,6 +557,7 @@ struct Session {
     edits: UnboundedSender<(String, PlaylistEdit)>,
     _sync: Slot,
     _art: Slot,
+    _line: Slot,
     _relay: Slot,
 }
 
@@ -621,7 +660,8 @@ impl Core {
             expired: Notify::new(),
             telling: tokio::sync::Mutex::default(),
         });
-        let (mut sync, mut art) = (Slot::default(), Slot::default());
+        let (mut sync, mut art, mut line) = (Slot::default(), Slot::default(), Slot::default());
+        line.run(shared.clone().listen());
         sync.run(shared.clone().keep_in_sync());
         art.run(shared.clone().fetch_art());
         // Not in a slot: the last report still goes out while the session is taken down.
@@ -642,6 +682,7 @@ impl Core {
             edits,
             _sync: sync,
             _art: art,
+            _line: line,
             _relay: serve,
         });
         self.out.send(Event::SignedIn(account));
@@ -858,6 +899,31 @@ impl Session {
                 let lines = shared.client.lyrics(&song).await.map(|l| l.lyrics).unwrap_or_default();
                 shared.out.send(Event::Lyrics { song, lines });
             }),
+            Command::Devices => {
+                drop(tokio::spawn(async move {
+                    let found = shared.client.sessions().await;
+                    if let Some(all) = shared.heard(found) {
+                        shared.out.send(Event::Devices(all));
+                    }
+                }));
+            }
+            Command::Steer { session, what } => {
+                drop(tokio::spawn(async move {
+                    let c = &shared.client;
+                    let done = match what {
+                        Steer::Play(item, start) => c.play_on(&session, &[item], seconds_to_ticks(start)).await,
+                        Steer::PlayPause => c.steer(&session, "PlayPause").await,
+                        Steer::Stop => c.steer(&session, "Stop").await,
+                        Steer::Next => c.steer(&session, "NextTrack").await,
+                        Steer::Previous => c.steer(&session, "PreviousTrack").await,
+                        Steer::Volume(percent) => c.set_volume_on(&session, percent).await,
+                    };
+                    if let Err(e) = &done {
+                        shared.out.send(Event::Error(format!("The other device didn't get that: {e}")));
+                    }
+                    shared.heard(done);
+                }));
+            }
             Command::Guide { from, to } => self.guide.run(async move {
                 let found = shared.guide(from, to).await;
                 shared.tell(found.map(Event::Guide));
@@ -1439,8 +1505,12 @@ impl Shared {
             is_muted: tick.muted,
             can_seek: p.live.is_none(),
             play_method: p.method,
-            audio_stream_index: None,
-            subtitle_stream_index: None,
+            audio_stream_index: tick.audio,
+            // Silence would mean that nothing is known.
+            subtitle_stream_index: Some(tick.subtitle.unwrap_or(-1)),
+            volume_level: tick.volume.round() as i32,
+            repeat_mode: tick.repeat.as_str(),
+            playback_order: if tick.shuffled { "Shuffle" } else { "Default" },
             live_stream_id: p.live.clone(),
         };
         let id = p.item.id.clone();
@@ -1520,6 +1590,84 @@ impl Shared {
             sync::library(&self.store, &self.client, view, bump).await?;
         }
         Ok(())
+    }
+
+    /// Keeps the line open on which the server calls.
+    async fn listen(self: Arc<Self>) {
+        let mut retry = Duration::from_secs(5);
+        let mut missed = false;
+        loop {
+            if let Ok(mut line) = self.client.socket().await {
+                // Without it others can't pick this app, which is no reason not to listen.
+                let _ = self.client.announce().await;
+                if std::mem::replace(&mut missed, true) {
+                    // Whatever changed meanwhile, nobody told.
+                    self.refresh.notify_one();
+                }
+                retry = Duration::from_secs(5);
+                self.heed(&mut line).await;
+            }
+            // Some servers sit behind something that lets no such line through.
+            tokio::time::sleep(retry).await;
+            retry = (retry * 2).min(Duration::from_secs(5 * 60));
+        }
+    }
+
+    /// Returns once the server hung up, or has been silent for too long.
+    async fn heed(self: &Arc<Self>, line: &mut Socket) {
+        let mut every = Duration::from_secs(30);
+        let mut heard = Instant::now();
+        let mut due = heard + every;
+        loop {
+            let news = tokio::select! {
+                news = line.next() => news,
+                () = tokio::time::sleep_until(due) => {
+                    due = Instant::now() + every;
+                    if heard.elapsed() > every * 4 || line.keep_alive().await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            let Some(news) = news else { return };
+            heard = Instant::now();
+            match news {
+                News::KeepAlive(seconds) => {
+                    every = Duration::from_secs((seconds / 2).max(1));
+                    due = Instant::now();
+                }
+                News::LibraryChanged => self.refresh.notify_one(),
+                News::UserData(all) => {
+                    let shared = self.clone();
+                    drop(tokio::spawn(async move { shared.marked_elsewhere(all).await }));
+                }
+                News::Order(Order::Play { items, at, start, how }) => {
+                    let shared = self.clone();
+                    drop(tokio::spawn(async move {
+                        if let Some(items) = shared.heard(shared.client.items_by_id(&items).await) {
+                            shared.out.send(Event::PlayThese { items, at, start, how });
+                        }
+                    }));
+                }
+                News::Order(order) => self.out.send(Event::Order(order)),
+            }
+        }
+    }
+
+    /// Something was watched or liked at another device; or here, and this is the echo.
+    async fn marked_elsewhere(&self, all: Vec<(String, UserData)>) {
+        let _order = self.telling.lock().await;
+        let ours = self.db(|s| s.queued_marks()).await.unwrap_or_default();
+        for (id, data) in all {
+            // What was changed here since counts, and the server is about to hear of it.
+            if ours.iter().any(|m| m.0 == id) {
+                continue;
+            }
+            let (item, stored) = (id.clone(), data.clone());
+            self.db(move |s| s.update_user_data(&item, |d| *d = stored)).await;
+            self.out.send(Event::UserData { id, data });
+        }
+        self.library_version.send_modify(|v| *v += 1);
     }
 
     async fn fetch_art(self: Arc<Self>) {

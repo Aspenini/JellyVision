@@ -1,6 +1,6 @@
 use crate::{
     ApiError, AuthResult, ImageRef, Item, ItemPage, MediaSegment, MediaSource, PlaybackInfo, PlaybackReport,
-    PublicInfo, QuickConnect, SegmentPage, Timer, UserData,
+    PublicInfo, QuickConnect, SegmentPage, Session, Timer, UserData,
 };
 use bytes::Bytes;
 use reqwest::{Method, RequestBuilder, Url};
@@ -62,6 +62,9 @@ pub fn normalize_server_url(input: &str) -> Result<Url, ApiError> {
     Ok(url)
 }
 
+const AGENT: &str = concat!("JellyVision/", env!("CARGO_PKG_VERSION"));
+const CONNECT: Duration = Duration::from_secs(6);
+
 /// A page of the library. `None` leaves the server's default.
 #[derive(Clone, Debug, Default)]
 pub struct ItemQuery<'a> {
@@ -80,8 +83,8 @@ pub struct ItemQuery<'a> {
 impl Client {
     pub fn new(server: Url, device: Device) -> Result<Self, ApiError> {
         let http = reqwest::Client::builder()
-            .user_agent(concat!("JellyVision/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(6))
+            .user_agent(AGENT)
+            .connect_timeout(CONNECT)
             // Per read, not per request: a slow but moving download is fine, a stalled one isn't.
             .read_timeout(Duration::from_secs(20))
             .pool_idle_timeout(Duration::from_secs(60))
@@ -108,7 +111,7 @@ impl Client {
     }
 
     /// The `Authorization` header's value: the only place a token is ever put.
-    fn authorization(&self) -> String {
+    pub(crate) fn authorization(&self) -> String {
         // The header is a list of quoted strings, so a quote in a computer's name would end it.
         let clean = |s: &str| {
             s.chars().filter(|c| c.is_ascii_graphic() && *c != '"' && *c != ',' || *c == ' ').collect::<String>()
@@ -136,6 +139,16 @@ impl Client {
 
     async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T, ApiError> {
         Ok(self.request(Method::GET, path)?.query(query).send().await?.error_for_status()?.json().await?)
+    }
+
+    pub(crate) fn address(&self, path: &str) -> Result<Url, ApiError> {
+        self.url(path)
+    }
+
+    /// For the socket: an HTTP/2 connection can't become one, and silence on it is no failure.
+    pub(crate) fn calling(&self) -> Result<reqwest::Client, ApiError> {
+        let http = reqwest::Client::builder().user_agent(AGENT).connect_timeout(CONNECT).http1_only();
+        Ok(http.build()?)
     }
 
     async fn send(&self, method: Method, path: &str) -> Result<(), ApiError> {
@@ -506,6 +519,60 @@ impl Client {
         let request = self.request(Method::DELETE, "Videos/ActiveEncodings")?.query(&query);
         request.send().await?.error_for_status()?;
         Ok(())
+    }
+
+    // ---- Other devices ----
+
+    /// Tells the server what this app can play and be told to do.
+    pub async fn announce(&self) -> Result<(), ApiError> {
+        let body = json!({
+            "PlayableMediaTypes": ["Audio", "Video"],
+            "SupportedCommands": crate::socket::ORDERS,
+            "SupportsMediaControl": true,
+            "SupportsPersistentIdentifier": true,
+        });
+        self.request(Method::POST, "Sessions/Capabilities/Full")?.json(&body).send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    /// Those this user may give orders to, without this one.
+    pub async fn sessions(&self) -> Result<Vec<Session>, ApiError> {
+        let query = [("controllableByUserId", self.user()?), ("activeWithinSeconds", "960")];
+        let mut all: Vec<Session> = self.get("Sessions", &query).await?;
+        all.retain(|s| s.supports_remote_control && s.device_id != self.0.device.id);
+        Ok(all)
+    }
+
+    /// Has another device play something. A series or an album counts for all that is in it.
+    pub async fn play_on(&self, session: &str, items: &[String], start: i64) -> Result<(), ApiError> {
+        let (items, start) = (items.join(","), start.to_string());
+        let query = [("playCommand", "PlayNow"), ("itemIds", &*items), ("startPositionTicks", &*start)];
+        let request = self.request(Method::POST, &format!("Sessions/{session}/Playing"))?.query(&query);
+        request.send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    /// One of "PlayPause", "Stop", "NextTrack", "PreviousTrack".
+    pub async fn steer(&self, session: &str, command: &str) -> Result<(), ApiError> {
+        self.send(Method::POST, &format!("Sessions/{session}/Playing/{command}")).await
+    }
+
+    pub async fn set_volume_on(&self, session: &str, percent: i32) -> Result<(), ApiError> {
+        let body = json!({ "Name": "SetVolume", "Arguments": { "Volume": percent.to_string() } });
+        let request = self.request(Method::POST, &format!("Sessions/{session}/Command"))?.json(&body);
+        request.send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    /// In the order asked for. Those that are gone, or not for this user, are left out.
+    pub async fn items_by_id(&self, ids: &[String]) -> Result<Vec<Item>, ApiError> {
+        let mut found = Vec::new();
+        // An address only gets so long.
+        for some in ids.chunks(100) {
+            let query = [("userId", self.user()?), ("ids", &some.join(",")), ("fields", LIST_FIELDS)];
+            found.extend(self.get::<ItemPage>("Items", &query).await?.items);
+        }
+        Ok(ids.iter().filter_map(|id| found.iter().find(|i| i.id == *id).cloned()).collect())
     }
 
     // ---- Live television ----
