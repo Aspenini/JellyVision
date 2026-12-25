@@ -261,6 +261,9 @@ impl State {
                 let fits = source["Bitrate"].as_i64() <= r.body["MaxStreamingBitrate"].as_i64();
                 let direct = r.body["EnableDirectPlay"] == true && fits;
                 source["SupportsDirectPlay"] = json!(direct);
+                for s in source["MediaStreams"].as_array_mut()?.iter_mut().filter(|s| s["IsExternal"] == true) {
+                    s["DeliveryUrl"] = json!(format!("/Videos/{id}/{id}/Subtitles/{}/0/Stream.subrip", s["Index"]));
+                }
                 if !direct {
                     convert(&mut source, id, &session, &r.body);
                 }
@@ -467,7 +470,15 @@ fn catalogue(movies: usize) -> Vec<Value> {
             "Type": "Movie", "RunTimeTicks": (80 + n as i64 * 13 % 75) * 60 * TICKS, "Taglines": ["Some maps lead home."],
             "MediaSources": sources(&id),
         });
-        all.push(with(common(&id, &title(n), n), extra));
+        let mut film = with(common(&id, &title(n), n), extra);
+        // Some have a subtitle file beside them that doesn't say what language it is in.
+        if let Some(streams) = film["MediaSources"][0]["MediaStreams"].as_array_mut().filter(|_| n % 10 == 3) {
+            streams.push(json!({
+                "Type": "Subtitle", "Index": 6, "Codec": "subrip", "IsExternal": true,
+                "DisplayTitle": "Undefined - SUBRIP - External",
+            }));
+        }
+        all.push(film);
     }
     for s in 0..36 {
         let series = format!("series{s:03}");

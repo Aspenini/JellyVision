@@ -283,6 +283,18 @@ fn a_converted_video_brings_the_sound_and_subtitles_asked_for() {
     let p = play(Quality::Original, false, Want::default());
     assert_eq!((p.method, p.audio.len(), p.drawn.len(), p.subtitles.len()), (api::PlayMethod::DirectPlay, 0, 0, 0));
 
+    // A file beside it is another matter: the player has to be told, and which one to show.
+    let beside = |want| {
+        let item = "movie00003".into();
+        app.engine.send(Command::Play { item, quality: Quality::Original, from_start: true, transcode: false, want });
+        app.playable()
+    };
+    let p = beside(Want { show_subtitles: true, ..Want::default() });
+    assert_eq!((p.method, p.subtitles.len(), shown(&p)), (api::PlayMethod::DirectPlay, 1, Some(6)));
+    assert_eq!(shown(&beside(Want::default())), None, "subtitles are off");
+    let english = Want { subtitle_languages: list("eng"), show_subtitles: true, ..Want::default() };
+    assert_eq!(shown(&beside(english)), None, "the player finds the English ones inside");
+
     // Too much for the chosen quality, so it is converted: subtitles arrive as files.
     let p = play(Quality::Low, false, Want::default());
     assert_eq!((p.method, p.audio.len(), chosen(&p.audio)), (api::PlayMethod::Transcode, 2, Some(1)));

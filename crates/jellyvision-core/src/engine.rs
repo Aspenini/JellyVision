@@ -1019,11 +1019,9 @@ impl Shared {
             .cloned()
             .ok_or(ApiError::Status(404))?;
         let converted = source.transcoding_url.is_some() && (transcode || !source.supports_direct_play);
-        let (mut audio, mut subtitle) = (None, None);
+        let (audio, subtitle) = (choose_audio(&source, want), choose_subtitle(&source, want));
         if converted {
             // Now that the streams are known, ask again for the right ones.
-            audio = choose_audio(&source, want);
-            subtitle = choose_subtitle(&source, want);
             let streams = Streams { source: &source.id, audio, subtitle };
             info = self.client.playback_info(id, quality.max_bitrate(), false, Some(&streams)).await?;
             let same = info.media_sources.iter().position(|s| s.id == source.id).unwrap_or(0);
@@ -1034,8 +1032,9 @@ impl Shared {
             _ => (self.client.direct_url(id, &source, info.play_session_id.as_deref())?, PlayMethod::DirectPlay),
         };
         let of = |kind: &'static str| source.media_streams.iter().filter(move |s| s.kind == kind);
-        // Playing the original, the player finds those inside it by itself. Converting leaves them
-        // all out, and the server hands them over as files, or draws them into the picture.
+        // Playing the original, the player finds those inside it by itself, and only has to be told
+        // about files beside it. Converting leaves them all out, and the server hands them over as
+        // files, or draws them into the picture.
         let file = |s: &&MediaStream| s.delivery_url.is_some() && (converted || s.is_external);
         let subtitles = of("Subtitle")
             .filter(file)
@@ -1269,7 +1268,17 @@ fn choose_subtitle(source: &MediaSource, want: &Want) -> Option<i32> {
     if let Some(picked) = want.subtitle {
         return picked.filter(|n| all.iter().any(|s| s.index == *n));
     }
-    let chosen = in_language(&all, &want.subtitle_languages).or(all.iter().find(|s| s.is_default).copied());
+    // Someone put a file beside the video for it to be used, but few say in its name what language
+    // it is in. One that does, and in another language than asked for, stays off.
+    let beside = || {
+        let fits = |s: &&&MediaStream| {
+            let unknown = s.language.as_deref().is_none_or(|l| l.is_empty() || l.eq_ignore_ascii_case("und"));
+            s.is_external && !s.is_forced && (unknown || want.subtitle_languages.is_empty())
+        };
+        all.iter().find(fits).copied()
+    };
+    let chosen =
+        in_language(&all, &want.subtitle_languages).or(all.iter().find(|s| s.is_default).copied()).or_else(beside);
     chosen.filter(|_| want.show_subtitles).map(|s| s.index)
 }
 
@@ -1279,5 +1288,50 @@ fn series_of(item: &Item) -> Option<String> {
         ItemKind::Series => Some(item.id.clone()),
         ItemKind::Season | ItemKind::Episode => item.series_id.clone(),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Subtitles from what tells them apart: language, whether a file, default, forced.
+    fn chosen(streams: &[(&str, bool, bool, bool)], languages: &[&str], show: bool) -> Option<i32> {
+        let stream = |(index, &(language, is_external, is_default, is_forced)): (usize, &(&str, bool, bool, bool))| {
+            let language = (!language.is_empty()).then(|| language.to_owned());
+            MediaStream {
+                kind: "Subtitle".into(),
+                index: index as i32,
+                language,
+                is_external,
+                is_default,
+                is_forced,
+                ..Default::default()
+            }
+        };
+        let source =
+            MediaSource { media_streams: streams.iter().enumerate().map(stream).collect(), ..Default::default() };
+        let subtitle_languages = languages.iter().map(|&l| l.to_owned()).collect();
+        choose_subtitle(&source, &Want { subtitle_languages, show_subtitles: show, ..Want::default() })
+    }
+
+    #[test]
+    fn a_subtitle_file_beside_the_video_shows_unless_something_fits_better() {
+        let (inside, file, english_file) =
+            (("ger", false, false, false), ("", true, false, false), ("eng", true, false, false));
+        assert_eq!(chosen(&[file], &["en", "eng"], true), Some(0), "a file of no known language");
+        assert_eq!(chosen(&[file], &["en", "eng"], false), None, "not with subtitles off");
+        assert_eq!(chosen(&[file, english_file], &["en", "eng"], true), Some(1), "the right language goes first");
+        assert_eq!(chosen(&[inside, english_file], &["de", "ger"], true), Some(0), "also inside the video");
+        assert_eq!(chosen(&[english_file], &["de", "ger"], true), None, "the wrong language stays off");
+        assert_eq!(chosen(&[inside, english_file], &[], true), Some(1), "any will do without a preference");
+        assert_eq!(chosen(&[file, ("ger", false, true, false)], &[], true), Some(1), "the video's own default");
+        assert_eq!(
+            chosen(&[("eng", false, false, true), english_file], &["eng"], true),
+            Some(1),
+            "forced is no full set"
+        );
+        assert_eq!(chosen(&[("", true, false, true)], &[], true), None);
+        assert_eq!(chosen(&[inside], &[], true), None);
     }
 }
