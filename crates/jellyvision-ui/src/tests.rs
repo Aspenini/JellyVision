@@ -4,7 +4,7 @@
 use crate::state::{Page, Stage, Ui};
 use crate::video::Video;
 use jellyvision_core::{Account, Config, Dirs, Engine, SecretStore};
-use jellyvision_player::{Device, Media, Phase, Player, Preferences, Status, Track, TrackKind};
+use jellyvision_player::{Device, Media, Phase, Player, Preferences, Screen, Status, Track, TrackKind};
 use jellyvision_testserver::{Server, TOKEN};
 use rune::{Env, Key, KeyEvent, Runtime};
 use std::sync::{Arc, Mutex};
@@ -113,9 +113,23 @@ impl Player for Fake {
     }
 }
 
+/// What was asked of it, and whether it is dark.
+#[derive(Clone, Default)]
+struct FakeScreen(Arc<Mutex<(Option<f64>, bool)>>);
+
+impl Screen for FakeScreen {
+    fn fit(&mut self, fps: Option<f64>) {
+        self.0.lock().unwrap().0 = fps;
+    }
+    fn is_switching(&self) -> bool {
+        self.0.lock().unwrap().1
+    }
+}
+
 struct Test {
     rt: Runtime<Ui>,
     player: Fake,
+    screen: FakeScreen,
     server: Server,
     _dir: tempfile::TempDir,
 }
@@ -136,13 +150,15 @@ impl Test {
             Config { account: signed_in.then_some(account), reduced_motion: true, ..Config::load(&dirs.config) };
         let player = Fake::default();
         let fake = Box::new(player.clone());
+        let fake_screen = FakeScreen::default();
+        let screen = Box::new(fake_screen.clone());
         let app = crate::app(move |waker| {
             let wake = waker.clone();
             let engine = Engine::start(config.clone(), dirs, Arc::new(Known), "Test".into(), move || wake()).unwrap();
-            Ui::new(engine, config, Video::with_player(waker.clone(), fake), waker)
+            Ui::new(engine, config, Video::with_player(waker.clone(), fake, screen), waker)
         });
         let rt = app.headless_runtime((1280.0, 800.0), Env::new(true, 1.0));
-        Self { rt, player, server, _dir: dir }
+        Self { rt, player, screen: fake_screen, server, _dir: dir }
     }
 
     /// Home, with everything on it.
@@ -574,6 +590,36 @@ fn subtitles_take_their_look_from_the_settings_and_their_timing_from_the_video()
     t.press(Key::Text("n".into()));
     t.until("the next episode", |t| t.rt.state.watching.as_ref().is_some_and(|w| w.id == "series000s1e5"));
     assert_eq!(t.rt.state.watching.as_ref().unwrap().subtitle_delay, 0.0, "another file, another timing");
+}
+
+#[test]
+fn the_screen_fits_the_video_only_in_full_screen_and_when_told_to() {
+    let mut t = Test::home();
+    let asked = |t: &Test| t.screen.0.lock().unwrap().0;
+    t.play_next_up();
+    t.player.set(|s| s.fps = 23.976);
+    t.rt.state.full.set(true);
+    t.rt.state.fit_screen();
+    assert_eq!(asked(&t), None, "off until it is turned on");
+    t.rt.state.configure(|c| c.match_refresh_rate = true);
+    t.pass(0.1);
+    assert_eq!(asked(&t), None, "in a window");
+    let step = |t: &mut Test, dark: bool| {
+        t.screen.0.lock().unwrap().1 = dark;
+        t.rt.state.full.set(true);
+        t.rt.state.watching.as_mut().unwrap().status = t.player.status();
+        t.rt.state.fit_screen();
+    };
+    step(&mut t, true);
+    assert_eq!((asked(&t), &*t.player.last()), (Some(23.976), "paused true"), "nothing is missed in the dark");
+    step(&mut t, false);
+    assert_eq!(t.player.last(), "paused false");
+    t.player.set(|s| (s.fps, s.phase) = (0.0, Phase::Loading));
+    step(&mut t, false);
+    assert_eq!(asked(&t), Some(23.976), "it stays between episodes");
+    t.press(Key::Escape);
+    t.pass(0.1);
+    assert_eq!(asked(&t), None);
 }
 
 #[test]

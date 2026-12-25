@@ -63,6 +63,8 @@ pub(crate) struct Watching {
     pub switching: bool,
     /// Seconds the subtitles come after the sound. Only for this video: its file is what is off.
     pub subtitle_delay: f64,
+    /// Paused by us, not by the user, until the screen has switched and shows something again.
+    held: bool,
 }
 
 impl Watching {
@@ -84,6 +86,7 @@ impl Watching {
             converting: false,
             switching: false,
             subtitle_delay: 0.0,
+            held: false,
         }
     }
 
@@ -282,6 +285,25 @@ impl Ui {
     }
 
     /// Takes in what the player says. Returns whether anything visible changed.
+    pub(crate) fn fit_screen(&mut self) {
+        let status = self.watching.as_ref().filter(|_| self.full.get()).map(|w| &w.status);
+        let fits = match status.filter(|_| self.config.match_refresh_rate) {
+            None => None,
+            Some(s) if s.fps > 0.0 && s.phase == Phase::Playing => Some(s.fps),
+            // Between two videos: the next one mostly wants the same.
+            Some(_) => self.fitted,
+        };
+        self.fitted = fits;
+        let dark = self.video.fit_screen(fits);
+        if let Some(w) = &mut self.watching
+            && w.held != dark
+            && (w.held || !w.status.paused && w.status.phase == Phase::Playing)
+        {
+            w.held = dark;
+            self.video.with(|p| p.set_paused(dark));
+        }
+    }
+
     pub(crate) fn follow_playback(&mut self, tx: &mut Tx) -> bool {
         let clock = self.clock;
         let status = self.video.status();

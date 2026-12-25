@@ -82,6 +82,8 @@ pub struct Config {
     pub autoplay_next: bool,
     pub skip_intros: bool,
     pub volume: f64,
+    /// In full screen, gives the screen a refresh rate the video fits.
+    pub match_refresh_rate: bool,
     /// The player's name for a sound device. Empty for the system's choice.
     pub audio_device: String,
     /// Formats a receiver decodes itself, by the player's names for them.
@@ -119,6 +121,7 @@ impl Default for Config {
             autoplay_next: true,
             skip_intros: false,
             volume: 100.0,
+            match_refresh_rate: false,
             audio_device: String::new(),
             passthrough: Vec::new(),
             exclusive_audio: false,

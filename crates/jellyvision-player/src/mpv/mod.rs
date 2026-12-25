@@ -337,6 +337,7 @@ const OBSERVED: &[(&str, c_int)] = &[
     ("hwdec-current", format::STRING),
     ("frame-drop-count", format::INT64),
     ("audio-device-list", format::STRING),
+    ("container-fps", format::DOUBLE),
 ];
 
 enum Value<'a> {
@@ -431,6 +432,7 @@ fn apply(s: &mut Status, name: &str, value: Option<Value<'_>>) -> bool {
             shown
         }
         ("duration", Some(Value::Number(v))) => replace(&mut s.duration, v),
+        ("container-fps", Some(Value::Number(v))) => replace(&mut s.fps, v),
         ("volume", Some(Value::Number(v))) => replace(&mut s.volume, v),
         ("speed", Some(Value::Number(v))) => replace(&mut s.speed, v),
         ("frame-drop-count", Some(Value::Number(v))) => {

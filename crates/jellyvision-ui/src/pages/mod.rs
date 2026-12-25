@@ -25,6 +25,7 @@ pub(crate) fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     s.density.set(cx.env().scale);
     s.in_front.set(cx.window_focused());
 
+    s.full.set(cx.is_full_screen());
     let root = el().w_full().h_full().fill(s.theme.bg).directional_focus();
     let root = match (&s.watching, s.stage) {
         (Some(w), _) => root.child(player::view(s, w, room, cx.is_full_screen())),

@@ -4,10 +4,12 @@
 //! [`FrameSink`], which the UI implements, on the player's own thread.
 
 mod mpv;
+mod screen;
 
 use std::sync::Arc;
 
 pub use mpv::MpvPlayer;
+pub use screen::{FixedScreen, Screen, SystemScreen};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlayerError {
@@ -96,6 +98,8 @@ pub struct Status {
     /// The decoder in use, such as `d3d11va-copy`; empty while decoding on the CPU.
     pub decoder: String,
     pub dropped_frames: i64,
+    /// Frames a second, `0.0` while unknown.
+    pub fps: f64,
     /// Where sound can go. Known from the start, whatever is playing.
     pub devices: Arc<[Device]>,
 }
@@ -176,6 +180,7 @@ impl Default for Status {
             tracks: Arc::new([]),
             decoder: String::new(),
             dropped_frames: 0,
+            fps: 0.0,
             devices: Arc::new([]),
         }
     }

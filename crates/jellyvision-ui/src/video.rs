@@ -1,6 +1,8 @@
 //! The player and the surface its pictures land on.
 
-use jellyvision_player::{FrameSink, Media, MemoryFrame, MpvPlayer, Options, Player, Preferences, Status};
+use jellyvision_player::{
+    FrameSink, Media, MemoryFrame, MpvPlayer, Options, Player, Preferences, Screen, Status, SystemScreen,
+};
 use rune::Waker;
 use rune::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, PlaneRecycler};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,6 +14,7 @@ pub struct Video {
     slot: Arc<Mutex<Slot>>,
     waker: Waker,
     options: Options,
+    screen: Mutex<Box<dyn Screen>>,
 }
 
 #[derive(Default)]
@@ -31,14 +34,23 @@ impl Video {
         let surface = Arc::new(NativeSurface::new());
         surface.set_waker(waker.clone());
         let slot = Slot { volume, ..Slot::default() };
-        Self { surface, slot: Arc::new(Mutex::new(slot)), waker, options }
+        let wake = waker.clone();
+        let screen = Mutex::new(Box::new(SystemScreen::new(Arc::new(move || wake()))) as Box<dyn Screen>);
+        Self { surface, slot: Arc::new(Mutex::new(slot)), waker, options, screen }
     }
 
-    /// With a player of the caller's making, for tests.
-    pub fn with_player(waker: Waker, player: Box<dyn Player>) -> Self {
-        let video = Self::new(waker, 100.0, Options::default());
+    /// With a player and a screen of the caller's making, for tests.
+    pub fn with_player(waker: Waker, player: Box<dyn Player>, screen: Box<dyn Screen>) -> Self {
+        let video = Self { screen: Mutex::new(screen), ..Self::new(waker, 100.0, Options::default()) };
         video.slot().player = Some(player);
         video
+    }
+
+    /// Fits the screen to the video, see [`Screen`]. Returns whether it is dark just now.
+    pub fn fit_screen(&self, fps: Option<f64>) -> bool {
+        let mut screen = self.screen.lock().unwrap_or_else(PoisonError::into_inner);
+        screen.fit(fps);
+        screen.is_switching()
     }
 
     fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {

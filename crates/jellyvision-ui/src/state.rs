@@ -104,6 +104,10 @@ pub struct Ui {
     pub(crate) query: TextEdit,
     pub(crate) results: Option<Results>,
     pub(crate) watching: Option<Watching>,
+    /// Whether the window fills the screen, as of the last view.
+    pub(crate) full: Cell<bool>,
+    /// The frame rate the screen was asked to fit.
+    pub(crate) fitted: Option<f64>,
     /// Where sound can go, as far as the player has said.
     pub(crate) devices: Arc<[Device]>,
     pub(crate) notice: Option<(String, f64)>,
@@ -143,6 +147,8 @@ impl Ui {
             query: TextEdit::default(),
             results: None,
             watching: None,
+            full: Cell::new(false),
+            fitted: None,
             devices: Arc::new([]),
             notice: None,
             scenery: Live::new(1.0),
@@ -164,6 +170,7 @@ impl Ui {
         changed |= self.art.poll(self.frame.get());
         changed |= self.follow_spotlight(tx);
         changed |= self.follow_playback(tx);
+        self.fit_screen();
         if self.watching.is_none()
             && *self.page() == Page::Settings
             && let Ok(Some(status)) = self.video.status()

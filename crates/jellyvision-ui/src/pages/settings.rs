@@ -114,6 +114,16 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
             "Where the server has marked them. Off shows a button instead.",
             on_off("intros", "Skip intros", c.skip_intros, |c, on| c.skip_intros = on),
         ))
+        .children(cfg!(windows).then(|| {
+            line(
+                "Match the screen to the video",
+                "In full screen, switches to a refresh rate that shows every frame equally long. \
+                 The screen goes dark for a moment.",
+                on_off("refresh", "Match the screen to the video", c.match_refresh_rate, |c, on| {
+                    c.match_refresh_rate = on;
+                }),
+            )
+        }))
         .child(heading("Subtitles"))
         .child(line(
             "Text size",
