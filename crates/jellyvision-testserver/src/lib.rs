@@ -242,7 +242,7 @@ impl State {
             ("GET", ["UserViews"]) => page(vec![
                 json!({ "Id": MOVIES, "Name": "Films", "Type": "CollectionFolder", "CollectionType": "movies" }),
                 json!({ "Id": SHOWS, "Name": "Series", "Type": "CollectionFolder", "CollectionType": "tvshows" }),
-                json!({ "Id": COLLECTIONS, "Name": "Collections", "Type": "CollectionFolder", "CollectionType": "boxsets" }),
+                json!({ "Id": COLLECTIONS, "Name": "Preserved Collections", "Type": "CollectionFolder", "CollectionType": "boxsets" }),
             ]),
             ("GET", ["Items"]) => self.query(r),
             ("GET", ["Persons"]) => page(self.pick(|i| i["Type"] == "Person" && named(i, r))),

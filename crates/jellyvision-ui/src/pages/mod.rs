@@ -91,7 +91,7 @@ fn rail(s: &Ui, room: Room) -> El {
             .role("button")
             .label(name.clone())
             .a11y_selected(here)
-            .size(76.0, 62.0)
+            .size(76.0, 68.0)
             .gap(5.0)
             .center()
             .radius(14.0)
@@ -100,7 +100,15 @@ fn rail(s: &Ui, room: Room) -> El {
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut Ui, tx: &mut Tx| s.go(page.clone(), tx))
             .child(icon(glyph, 23.0).color(ink))
-            .child(text(name).font(rune::TextStyle::new(12.0, 560.0)).color(ink).max_w(70.0).truncate())
+            .child(
+                text(name)
+                    .font(rune::TextStyle::new(12.0, 560.0))
+                    .color(ink)
+                    .max_w(74.0)
+                    .wrap()
+                    .max_lines(2)
+                    .align(rune::Align::Center),
+            )
     };
     let bar = if room.narrow() {
         places.push(settings);
@@ -119,8 +127,8 @@ fn rail(s: &Ui, room: Room) -> El {
             .role("navigation")
             .pin(Some(0.0), Some(0.0), None, None)
             .size(room.rail, room.h)
-            .py(18.0)
-            .gap(8.0)
+            .py(15.0)
+            .gap(2.0)
             .items_center()
             .linear_gradient(
                 std::f32::consts::FRAC_PI_2,
@@ -134,7 +142,7 @@ fn rail(s: &Ui, room: Room) -> El {
                 .key("offline")
                 .role("button")
                 .label("Offline. Try the server again")
-                .size(76.0, 62.0)
+                .size(76.0, 68.0)
                 .gap(5.0)
                 .center()
                 .radius(14.0)

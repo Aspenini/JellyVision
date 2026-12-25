@@ -1,5 +1,6 @@
 [package]
 name = "jellyvision"
+default-run = "jellyvision"
 version.workspace = true
 edition.workspace = true
 
