@@ -57,6 +57,9 @@ the Secret Service.
 - **Media goes through a relay on this computer** (`jellyvision-core/src/relay.rs`). It adds the
   token and checks the server's certificate and host name, so libmpv never sees the token and
   addresses never contain it.
+- **One line to the server stays open** for news, orders from other devices, and groups watching
+  together. In a group the server only says who should do what at which moment; keeping to it is up
+  to each device (`jellyvision-ui/src/together.rs`).
 - **On Windows video stays on the graphics card.** On macOS and Linux it is copied through memory
   for now, which costs more at 4K.
 

@@ -5,6 +5,7 @@ use crate::pages::live::LiveTv;
 use crate::queue::Queue;
 use crate::remote::Casting;
 use crate::theme::{Theme, theme};
+use crate::together::{Meeting, Party};
 use crate::video::Video;
 use crate::watch::Watching;
 use jellyvision_core::{
@@ -137,6 +138,12 @@ pub struct Ui {
     /// The open "Add to a playlist" dialog.
     pub(crate) adding: Option<Adding>,
     pub(crate) casting: Option<Casting>,
+    pub(crate) meeting: Option<Meeting>,
+    /// When the dialog was last open, until its closing is dealt with.
+    pub(crate) met: Option<f64>,
+    pub(crate) party: Option<Party>,
+    /// A group was asked for that is to go on with what plays here.
+    pub(crate) founding: bool,
     pub(crate) notice: Option<(String, f64)>,
     /// Brightness of the scenery behind a page, dimmed as the page scrolls over it.
     pub(crate) scenery: Live<f32>,
@@ -188,6 +195,10 @@ impl Ui {
             devices: Arc::new([]),
             adding: None,
             casting: None,
+            meeting: None,
+            met: None,
+            party: None,
+            founding: false,
             notice: None,
             scenery: Live::new(1.0),
             clock: 0.0,
@@ -211,6 +222,7 @@ impl Ui {
         self.fit_screen();
         changed |= self.follow_live(tx);
         self.follow_casting(tx);
+        changed |= self.follow_group(tx);
         changed |= self.follow_system_controls(tx);
         if !self.player_in_front()
             && *self.page() == Page::Settings
@@ -261,6 +273,7 @@ impl Ui {
                 tx.focus_when_shown("play", false);
             }
             Event::SignedOut { expired } => {
+                self.party = None;
                 self.stop_watching(tx);
                 let address = self.config.account.take().map(|a| a.server).unwrap_or_default();
                 self.sign_in = SignIn { address: TextEdit::new(address), ..SignIn::default() };
@@ -277,6 +290,7 @@ impl Ui {
                 self.live = LiveTv::default();
                 self.adding = None;
                 self.casting = None;
+                self.meeting = None;
                 self.detail = None;
                 self.results = None;
                 self.scrolls.borrow_mut().clear();
@@ -372,6 +386,11 @@ impl Ui {
                 Some(c) => c.devices = Some(all),
                 None => return false,
             },
+            event @ (Event::Groups(_)
+            | Event::Group(_)
+            | Event::GroupQueue(..)
+            | Event::GroupOrder(..)
+            | Event::GroupLost) => self.on_group(event, tx),
             event @ (Event::Guide(_)
             | Event::Recordings(_)
             | Event::Schedule { .. }
@@ -637,6 +656,10 @@ impl Ui {
 
     pub(crate) fn on_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         if self.player_in_front() {
+            if self.meeting.is_some() && !matches!(event.key, Key::Media(_)) {
+                // The dialog is above the player, and the keys are for it.
+                return false;
+            }
             return self.on_player_key(event, tx);
         }
         match &event.key {

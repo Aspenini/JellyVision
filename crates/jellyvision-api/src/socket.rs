@@ -1,6 +1,6 @@
 //! The line on which a server calls by itself: orders from other devices, and news of changes.
 
-use crate::{ApiError, Client, UserData, ticks_to_seconds};
+use crate::{ApiError, Client, GroupNews, UserData, group, ticks_to_seconds};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{StatusCode, Upgraded};
 use serde::Deserialize;
@@ -15,6 +15,7 @@ pub enum News {
     KeepAlive(u64),
     Order(Order),
     LibraryChanged,
+    Group(GroupNews),
     UserData(Vec<(String, UserData)>),
 }
 
@@ -201,6 +202,8 @@ fn read(text: &str) -> Option<News> {
             let one = |d: &Value| Some((d["ItemId"].as_str()?.to_owned(), UserData::deserialize(d).ok()?));
             News::UserData(list.filter_map(one).collect())
         }
+        "SyncPlayGroupUpdate" => News::Group(group::update(&data)?),
+        "SyncPlayCommand" => News::Group(GroupNews::Order(group::order(&data)?)),
         "Play" => News::Order(play(&data)?),
         "Playstate" => News::Order(match data["Command"].as_str()? {
             "Pause" => Order::Pause,

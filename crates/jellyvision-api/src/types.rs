@@ -18,7 +18,7 @@ pub fn seconds_to_ticks(seconds: f64) -> i64 {
 }
 
 /// `null` where the schema promises a value becomes that value's default.
-fn or_default<'de, D, T>(d: D) -> Result<T, D::Error>
+pub(crate) fn or_default<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de> + Default,

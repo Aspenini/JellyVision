@@ -2,7 +2,7 @@
 
 use crate::queue::Repeat;
 use crate::state::Ui;
-use jellyvision_core::api::Repeating;
+use jellyvision_core::api::{Ask, Repeating};
 use jellyvision_core::{Command, Item, ItemKind, Offer, Playback, Tick, TickKind, Want};
 use jellyvision_player::{Media, Phase, Status, SubtitleFile, Track, TrackKind};
 use rune::{Key, KeyEvent, MediaKey, Tx};
@@ -259,6 +259,9 @@ impl Watching {
 
 impl Ui {
     pub(crate) fn play(&mut self, item: &Item, from_start: bool, tx: &mut Tx) {
+        if self.share(std::slice::from_ref(item), 0, crate::together::resume(item, from_start)) {
+            return;
+        }
         self.queue = None;
         self.start(item, from_start, tx);
     }
@@ -383,6 +386,7 @@ impl Ui {
             self.engine.send(Command::Replaced(old));
         } else {
             w.reported = None;
+            self.hold_for_group();
         }
         true
     }
@@ -413,13 +417,16 @@ impl Ui {
             && (w.held || !w.status.paused && w.status.phase == Phase::Playing)
         {
             w.held = dark;
-            self.video.with(|p| p.set_paused(dark));
+            let rests = self.group_rests();
+            self.video.with(|p| p.set_paused(dark || rests));
         }
     }
 
     pub(crate) fn follow_playback(&mut self, tx: &mut Tx) -> bool {
         let clock = self.clock;
         let status = self.video.status();
+        // Skipping intros by itself, every device would have the whole group jump.
+        let shared = self.is_shared();
         let Some(w) = &mut self.watching else { return false };
         let mut changed = false;
         match status {
@@ -471,11 +478,7 @@ impl Ui {
                     volume: self.config.volume.round() as i32,
                     audio: w.chosen(TrackKind::Audio),
                     subtitle: w.chosen(TrackKind::Subtitle),
-                    repeat: self.queue.as_ref().map_or(Repeating::None, |q| match q.repeat {
-                        Repeat::Off => Repeating::None,
-                        Repeat::All => Repeating::All,
-                        Repeat::One => Repeating::One,
-                    }),
+                    repeat: self.queue.as_ref().map_or(Repeating::None, |q| q.repeat.for_server()),
                     shuffled: self.queue.as_ref().is_some_and(|q| q.is_shuffled()),
                 };
                 // A dragged slider would tell the server about every step.
@@ -484,7 +487,7 @@ impl Ui {
                 if told != w.told && !news {
                     tx.wake_after(Duration::from_secs_f64(SETTLED));
                 }
-                if let Some(end) = w.intro_end().filter(|_| self.config.skip_intros && !w.skipped_intro) {
+                if let Some(end) = w.intro_end().filter(|_| self.config.skip_intros && !shared && !w.skipped_intro) {
                     w.skipped_intro = true;
                     self.video.with(|p| p.seek(end, true));
                 }
@@ -499,6 +502,7 @@ impl Ui {
                     self.report(kind);
                 }
             }
+            Phase::Ended if shared => self.group_ended(),
             Phase::Ended if w.live => {
                 if w.error.is_none() {
                     w.error = Some("The channel has stopped.".into());
@@ -573,6 +577,7 @@ impl Ui {
             return;
         }
         self.report_stop();
+        self.drop_out();
         let old = self.watching.take();
         let music = old.as_ref().is_some_and(|w| w.music);
         let back = old.filter(|w| w.live).map_or_else(|| "play".to_owned(), |w| format!("channel-{}", w.id));
@@ -628,7 +633,9 @@ impl Ui {
 
     pub(crate) fn set_paused(&mut self, paused: bool, tx: &mut Tx) {
         let Some(w) = &self.watching else { return };
-        if w.status.phase == Phase::Ended {
+        if self.is_shared() {
+            self.ask(if paused { Ask::Pause } else { Ask::Unpause });
+        } else if w.status.phase == Phase::Ended {
             self.video.with(|p| {
                 p.seek(0.0, true);
                 p.set_paused(false);
@@ -642,7 +649,7 @@ impl Ui {
     pub(crate) fn skip(&mut self, seconds: f64, tx: &mut Tx) {
         let Some(w) = self.watching.as_ref().filter(|w| !w.live) else { return self.show_controls(tx) };
         let to = (w.status.time + seconds).clamp(0.0, (w.duration() - 1.0).max(0.0));
-        self.video.with(|p| p.seek(to, true));
+        self.seek(to, true);
         self.show_controls(tx);
     }
 
@@ -664,6 +671,13 @@ impl Ui {
 
     pub(crate) fn seek(&mut self, to: f64, exact: bool) {
         if self.watching.as_ref().is_some_and(|w| w.live) {
+            return;
+        }
+        if self.is_shared() {
+            // The others needn't follow a hand along the bar.
+            if exact {
+                self.ask(Ask::Seek(to));
+            }
             return;
         }
         self.video.with(|p| p.seek(to, exact));
@@ -794,6 +808,9 @@ impl Ui {
     }
 
     pub(crate) fn retry(&mut self, tx: &mut Tx) {
+        if self.retries_along() {
+            return self.play_along(tx);
+        }
         let Some(w) = &self.watching else { return };
         let item = w.playback.as_ref().map_or_else(|| w.item.clone(), |p| p.item.clone());
         self.start(&item, false, tx);

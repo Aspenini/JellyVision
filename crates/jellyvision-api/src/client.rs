@@ -137,7 +137,7 @@ impl Client {
         Ok(self.0.http.request(method, self.url(path)?).header("Authorization", self.authorization()))
     }
 
-    async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T, ApiError> {
+    pub(crate) async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T, ApiError> {
         Ok(self.request(Method::GET, path)?.query(query).send().await?.error_for_status()?.json().await?)
     }
 
@@ -517,6 +517,12 @@ impl Client {
     pub async fn stop_converting(&self, session: &str) -> Result<(), ApiError> {
         let query = [("deviceId", &*self.0.device.id), ("playSessionId", session)];
         let request = self.request(Method::DELETE, "Videos/ActiveEncodings")?.query(&query);
+        request.send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    pub(crate) async fn tell_group(&self, path: &str, body: &serde_json::Value) -> Result<(), ApiError> {
+        let request = self.request(Method::POST, &format!("SyncPlay/{path}"))?.json(body);
         request.send().await?.error_for_status()?;
         Ok(())
     }

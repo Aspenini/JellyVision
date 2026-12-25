@@ -1,5 +1,5 @@
 use super::scroller;
-use crate::icons::CAST;
+use crate::icons::{CAST, TOGETHER};
 use crate::parts::{Room, button, choices, toggles};
 use crate::state::{Page, Ui};
 use crate::theme::{THEMES, font};
@@ -202,6 +202,11 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
             "Those that have Jellyfin open, signed in to the same server.",
             button(s, "cast-open", Some(&CAST), "Other devices", false)
                 .on_press(|s: &mut Ui, tx: &mut Tx| s.cast(None, tx)),
+        ));
+        body = body.child(line(
+            "Watch together",
+            "Everybody in a group sees the same thing at the same moment, wherever they are.",
+            button(s, "together-open", Some(&TOGETHER), "Groups", false).on_press(|s: &mut Ui, tx: &mut Tx| s.meet(tx)),
         ));
     }
     if let Some(a) = &s.account {

@@ -966,6 +966,120 @@ fn another_device_can_take_over_and_be_told_what_to_do() {
     assert!(!t.has("cast-close"));
 }
 
+/// What was asked of the group under this name.
+fn asked(t: &Test, what: &str) -> usize {
+    t.server.count(&format!("POST /SyncPlay/{what}"))
+}
+
+fn paused(t: &Test) -> bool {
+    t.rt.state.watching.as_ref().is_some_and(|w| w.status.paused)
+}
+
+#[test]
+fn a_group_starts_pauses_and_waits_as_one() {
+    use jellyvision_testserver::json;
+    let mut t = Test::home();
+    t.until("the line", |t| t.server.call("Other", json!(null)) == 1);
+    t.play_next_up();
+    t.player.set(|s| s.time = 300.0);
+    t.pass(0.1);
+    t.click("player-together");
+    t.until("the groups", |t| t.says("Film night"));
+    t.press(Key::Escape);
+    assert!(!t.has("together") && t.rt.state.watching.is_some(), "only the dialog closes");
+    t.click("player-together");
+    t.until("the button", |t| t.has("together-new"));
+    t.click("together-new");
+    // What played goes on, for everybody: loaded again, and held until the group starts it.
+    t.until("the group to play", |t| {
+        t.rt.state.is_shared() && t.server.group().is_some_and(|g| g.0 == "Playing") && !paused(t)
+    });
+    assert!(t.player.did_last(9).contains(&"load at 300".to_owned()));
+    let did = t.player.did_last(9);
+    let held = did.iter().position(|d| d == "paused true").unwrap();
+    assert!(did[..held].contains(&"paused false".to_owned()), "held first, then started: {did:?}");
+    t.server.other("Ada", "Join", &json!({ "GroupId": "group1" }));
+    t.until("Ada", |t| t.says("Ada joined the group"));
+
+    t.server.other("Ada", "Pause", &json!(null));
+    t.until("Ada's pause", paused);
+    // Pressed here, it goes to the group, and comes back as an order.
+    t.press(Key::Text(" ".into()));
+    t.until("the start for both", |t| !paused(t));
+    assert_eq!(asked(&t, "Unpause"), 1);
+    t.server.other("Ada", "Seek", &json!({ "PositionTicks": 12_000_000_000_i64 }));
+    t.until("the jump", |t| t.player.did_last(9).contains(&"seek 1200 true".to_owned()));
+    t.until("both to go on", |t| t.server.group().unwrap().0 == "Playing" && !paused(t));
+
+    // A bit behind is made up for by playing faster, a lot by a jump.
+    let behind = |t: &Test, by: f64| {
+        let now = t.server.group().unwrap().1;
+        t.player.set(|s| s.time = now - by);
+    };
+    behind(&t, 1.0);
+    t.until("more speed", |t| t.player.last() == "speed 1.25");
+    behind(&t, 0.0);
+    t.until("the usual speed", |t| t.player.last() == "speed 1");
+    behind(&t, 60.0);
+    t.until("the jump ahead", |t| t.player.last().starts_with("seek 12"));
+
+    // Out of data for a while: the others wait.
+    let ready = asked(&t, "Ready");
+    t.player.set(|s| s.buffering = true);
+    t.until("word of it", |t| asked(t, "Buffering") == 1 && t.server.group().unwrap().0 == "Waiting");
+    let now = t.server.group().unwrap().1;
+    t.player.set(|s| (s.buffering, s.time) = (false, now));
+    t.until("everybody to go on", |t| asked(t, "Ready") > ready && t.server.group().unwrap().0 == "Playing");
+}
+
+#[test]
+fn one_can_leave_and_come_back_while_the_group_goes_on() {
+    use jellyvision_testserver::json;
+    let mut t = Test::home();
+    t.until("the line", |t| t.server.call("Other", json!(null)) == 1);
+    let film =
+        |id: &str| json!({ "PlayingQueue": [id, "movie00009"], "PlayingItemPosition": 0, "StartPositionTicks": 0 });
+    t.server.other("Ada", "SetNewQueue", &film("movie00004"));
+    t.server.other("Ada", "Unpause", &json!(null));
+    t.rt.state.meet_for_test();
+    t.until("the group", |t| t.has("together-join-group1"));
+    t.click("together-join-group1");
+    let watched = |t: &Test| t.rt.state.watching.as_ref().filter(|w| w.playback.is_some()).map(|w| w.id.clone());
+    t.until("the film", |t| watched(t).as_deref() == Some("movie00004") && !paused(t));
+    t.until("the group to go on", |t| t.server.group().unwrap().0 == "Playing");
+
+    t.press(Key::Escape);
+    assert!(t.rt.state.watching.is_none());
+    t.until("word of it", |t| asked(t, "SetIgnoreWait") == 1);
+    assert_eq!(t.server.group().unwrap().0, "Playing", "without this device");
+    // What the others go on to doesn't pull anybody back.
+    t.server.other("Ada", "SetNewQueue", &film("movie00005"));
+    t.until("the news", |t| t.says("Film night is watching"));
+    assert!(t.rt.state.watching.is_none());
+    t.server.other("Ada", "Unpause", &json!(null));
+    t.click("together-chip");
+    t.click("together-along");
+    t.until("the other film", |t| watched(t).as_deref() == Some("movie00005") && !paused(t));
+
+    // At the end the group goes on, once, and is through after the last.
+    t.player.set(|s| s.phase = Phase::Ended);
+    t.until("the next", |t| watched(t).as_deref() == Some("movie00009") && !paused(t));
+    assert_eq!(asked(&t, "NextItem"), 1);
+    t.player.set(|s| s.phase = Phase::Ended);
+    t.until("the end", |t| t.rt.state.watching.is_none() && t.server.group().unwrap().0 == "Idle");
+    assert!(t.rt.state.party.is_some(), "still together");
+    // Played from here, it plays for all.
+    t.server.other("Ada", "SetNewQueue", &film("movie00006"));
+    t.until("one more", |t| watched(t).as_deref() == Some("movie00006"));
+    t.press(Key::Escape);
+    t.click("together-chip");
+    t.click("together-leave");
+    t.until("the way out", |t| t.rt.state.party.is_none());
+    t.press(Key::Escape);
+    assert!(!t.has("together-chip"));
+    t.server.set_online(false);
+}
+
 #[test]
 fn chapters_can_be_picked_and_stepped_through() {
     let mut t = Test::home();

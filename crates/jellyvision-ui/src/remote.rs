@@ -6,7 +6,7 @@ use crate::parts::{Room, button, round};
 use crate::queue::{Queue, Repeat};
 use crate::state::{Page, Ui};
 use crate::theme::font;
-use jellyvision_core::api::{self, Button, Order, PlayHow, Repeating, Session};
+use jellyvision_core::api::{self, Ask, Button, Order, PlayHow, Repeating, Session};
 use jellyvision_core::{Command, Item, Steer};
 use jellyvision_player::TrackKind;
 use rune::{Color, El, Key, KeyEvent, ScrollSpec, Transition, Tx, col, el, icon, row, text};
@@ -35,6 +35,9 @@ impl Ui {
         if how == PlayHow::Now || self.watching.is_none() {
             let at = at.min(items.len() - 1);
             let first = items[at].clone();
+            if self.share(&items, at, start) {
+                return;
+            }
             if items.len() == 1 {
                 // On its own, an episode is still followed by the next.
                 self.play(&first, true, tx);
@@ -46,6 +49,7 @@ impl Ui {
             }
             return;
         }
+        let shared = self.is_shared();
         let present = self.watching.as_ref().map(|w| w.shown().clone());
         let queue = self.queue.get_or_insert_with(|| Queue::new(present.into_iter().collect(), 0));
         let to = if how == PlayHow::Next { queue.at + 1 } else { queue.items.len() };
@@ -54,7 +58,10 @@ impl Ui {
             1 => format!("{} was added to the queue", items[0].name),
             n => format!("{n} titles were added to the queue"),
         });
-        if let Some(queue) = &mut self.queue {
+        if shared {
+            let items = items.into_iter().map(|i| i.id).collect();
+            self.ask(Ask::Add { items, next: how == PlayHow::Next });
+        } else if let Some(queue) = &mut self.queue {
             queue.items.splice(to..to, items);
         }
     }
@@ -105,13 +112,11 @@ impl Ui {
             Order::Audio(stream) => self.pick_stream(TrackKind::Audio, Some(stream)),
             Order::Subtitle(stream) => self.pick_stream(TrackKind::Subtitle, stream),
             Order::Repeat(how) => {
-                if let Some(q) = &mut self.queue {
-                    q.repeat = match how {
-                        Repeating::None => Repeat::Off,
-                        Repeating::All => Repeat::All,
-                        Repeating::One => Repeat::One,
-                    };
-                }
+                self.set_repeat(match how {
+                    Repeating::None => Repeat::Off,
+                    Repeating::All => Repeat::All,
+                    Repeating::One => Repeat::One,
+                });
             }
             Order::Shuffle(on) => {
                 if self.queue.as_ref().is_some_and(|q| q.is_shuffled() != on) {

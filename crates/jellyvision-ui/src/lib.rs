@@ -17,6 +17,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod together;
 mod video;
 mod watch;
 

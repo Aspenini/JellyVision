@@ -1,7 +1,9 @@
 //! What plays one after another: a playlist, a collection, a series.
 
 use crate::state::Ui;
+use crate::together::resume;
 use jellyvision_core::Item;
+use jellyvision_core::api::{Ask, Repeating};
 use rune::Tx;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -22,6 +24,16 @@ impl Repeat {
     }
 }
 
+impl Repeat {
+    pub fn for_server(self) -> Repeating {
+        match self {
+            Self::Off => Repeating::None,
+            Self::All => Repeating::All,
+            Self::One => Repeating::One,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Queue {
     pub items: Vec<Item>,
@@ -35,6 +47,11 @@ pub(crate) struct Queue {
 impl Queue {
     pub fn new(items: Vec<Item>, at: usize) -> Self {
         Self { at: at.min(items.len().saturating_sub(1)), items, ..Self::default() }
+    }
+
+    /// The server keeps the order from before shuffling to itself.
+    pub fn of_group(items: Vec<Item>, at: usize, shuffled: bool) -> Self {
+        Self { before: shuffled.then(Vec::new), ..Self::new(items, at) }
     }
 
     pub fn current(&self) -> Option<&Item> {
@@ -114,11 +131,17 @@ impl Ui {
             queue.shuffle(true, seed());
         }
         let Some(first) = queue.current().cloned() else { return };
+        if self.share(&queue.items, queue.at, resume(&first, false)) {
+            return;
+        }
         self.start(&first, false, tx);
         self.queue = Some(queue);
     }
 
     pub(crate) fn jump_to(&mut self, n: usize, from_start: bool, tx: &mut Tx) {
+        if let Some(entry) = self.group_entry(n) {
+            return self.ask(Ask::Jump(entry));
+        }
         let Some(item) = self.queue.as_ref().and_then(|q| q.items.get(n)).cloned() else { return };
         if let Some(q) = &mut self.queue {
             q.at = n;
@@ -141,6 +164,9 @@ impl Ui {
     }
 
     pub(crate) fn play_next(&mut self, tx: &mut Tx) {
+        if self.group_next() {
+            return;
+        }
         match &self.queue {
             Some(q) => {
                 if let Some(n) = q.after() {
@@ -159,20 +185,39 @@ impl Ui {
     pub(crate) fn play_previous(&mut self, tx: &mut Tx) {
         let early = self.watching.as_ref().is_some_and(|w| w.live || w.status.time < 5.0);
         match self.queue.as_ref().and_then(Queue::before).filter(|_| early) {
+            Some(_) if self.group_previous() => {}
             Some(n) => self.jump_to(n, true, tx),
             None => self.seek(0.0, true),
         }
     }
 
     pub(crate) fn toggle_shuffle(&mut self) {
+        if self.is_shared() {
+            return self.ask(Ask::Shuffle(!self.queue.as_ref().is_some_and(Queue::is_shuffled)));
+        }
         if let Some(q) = &mut self.queue {
             q.shuffle(!q.is_shuffled(), seed());
         }
     }
 
     pub(crate) fn cycle_repeat(&mut self) {
-        if let Some(q) = &mut self.queue {
-            q.repeat = q.repeat.next();
+        let next = self.queue.as_ref().map(|q| q.repeat.next());
+        self.set_repeat(next.unwrap_or_default());
+    }
+
+    pub(crate) fn set_repeat(&mut self, how: Repeat) {
+        if self.is_shared() {
+            self.ask(Ask::Repeat(how.for_server()));
+        } else if let Some(q) = &mut self.queue {
+            q.repeat = how;
+        }
+    }
+
+    pub(crate) fn take_out(&mut self, n: usize) {
+        if let Some(entry) = self.group_entry(n) {
+            self.ask(Ask::Remove(entry));
+        } else if let Some(q) = &mut self.queue {
+            q.remove(n);
         }
     }
 }

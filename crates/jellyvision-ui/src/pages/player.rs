@@ -48,15 +48,12 @@ pub(super) fn view(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
     if let Some(why) = &w.error {
         out = out.child(failure(room, why));
     } else if w.is_waiting() {
-        let what = if w.converting || w.switching { "The server is converting this for playback" } else { "Loading" };
-        out = out.child(
-            col()
-                .pin(Some(0.0), Some(0.0), None, None)
-                .size(room.w, room.h)
-                .center()
-                .inert()
-                .child(text(what).key("waiting").role("status").font(font::HEADING).color(white(0.85))),
-        );
+        out = out.child(waiting(
+            room,
+            if w.converting || w.switching { "The server is converting this for playback" } else { "Loading" },
+        ));
+    } else if s.waits_for_others() {
+        out = out.child(waiting(room, "Waiting for the others"));
     }
     if w.controls || w.error.is_some() {
         out = out.child(top(s, w, room)).child(bottom(s, w, room, full));
@@ -71,6 +68,15 @@ pub(super) fn view(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
             .map(|end| pill("skip-intro", &NEXT, "Skip intro".into()).on_press(move |s: &mut Ui| s.seek(end, true)))
     };
     out.children(offer.map(|o| o.pin(None, None, Some(room.gutter), Some(lift)).max_w(room.w - room.gutter * 2.0)))
+}
+
+fn waiting(room: Room, what: &'static str) -> El {
+    col()
+        .pin(Some(0.0), Some(0.0), None, None)
+        .size(room.w, room.h)
+        .center()
+        .inert()
+        .child(text(what).key("waiting").role("status").font(font::HEADING).color(white(0.85)))
 }
 
 fn pill(key: &str, glyph: &'static Icon, label: String) -> El {
@@ -132,6 +138,12 @@ fn top(s: &Ui, w: &Watching, room: Room) -> El {
                 .child(text(w.title.clone()).font(font::HEADING).color(white(1.0)).max_w(room.w * 0.7).truncate())
                 .children(under.map(|u| text(u).font(font::META).color(white(0.78)).max_w(room.w * 0.7).truncate())),
         )
+        .child(el().grow(1.0))
+        .children((!w.live).then(|| {
+            let button = control("player-together", &TOGETHER, "Watch together", 46.0);
+            let button = if s.is_shared() { button.fill(white(0.24)) } else { button };
+            button.on_press(|s: &mut Ui, tx: &mut Tx| s.meet(tx))
+        }))
 }
 
 fn bottom(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
@@ -193,7 +205,8 @@ fn bottom(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
         let label = if w.live { "Channels" } else { "Queue" };
         right = right.child(menu_button("player-queue", &QUEUE, label, Menu::Queue));
     }
-    if !w.live {
+    // A group has the one speed.
+    if !w.live && !s.is_shared() {
         right = right.child(menu_button("player-speed", &SPEED, "Speed", Menu::Speed));
     }
     right = right.child(
@@ -484,9 +497,7 @@ pub(super) fn queue_lines(q: &Queue) -> Vec<El> {
         let out = control(&format!("queue-out-{n}"), &CLOSE, "Take out of the queue", 38.0);
         row().h(44.0).items_center().child(pick).children((!now).then(|| {
             out.on_press(move |s: &mut Ui| {
-                if let Some(q) = &mut s.queue {
-                    q.remove(n);
-                }
+                s.take_out(n);
             })
         }))
     });

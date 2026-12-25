@@ -3,13 +3,14 @@ use crate::relay::{Address, Relay};
 use crate::{Account, Config, Dirs, Quality, SecretStore};
 use bytes::Bytes;
 use jellyvision_api::{
-    ApiError, AuthResult, Client, Device, ImageRef, Item, ItemKind, LyricLine, MediaSegment, MediaSource, MediaStream,
-    News, Order, PlayHow, PlayMethod, PlaybackReport, Repeating, Socket, Streams, Timer, UserData, moment,
-    normalize_server_url, seconds_to_ticks, stamp,
+    ApiError, Ask, AuthResult, Client, Device, Group, GroupNews, GroupOrder, GroupQueue, ImageRef, Item, ItemKind,
+    LyricLine, MediaSegment, MediaSource, MediaStream, News, Order, PlayHow, PlayMethod, PlaybackReport, Repeating,
+    Socket, Streams, Timer, UserData, moment, normalize_server_url, seconds_to_ticks, stamp,
 };
 use jellyvision_cache::{Artwork, CacheError, Card, Facets, PendingMark, Store, View, sync};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc::UnboundedReceiver, mpsc::UnboundedSender, watch};
@@ -25,6 +26,10 @@ const MIX: usize = 200;
 /// Channels of a guide. Some people have thousands, and look at the first few.
 const CHANNELS: usize = 1500;
 const RECORDINGS: usize = 300;
+/// Episodes a group goes on with.
+const TOGETHER: usize = 100;
+/// How often clocks are compared while watching together.
+const CLOCKS: Duration = Duration::from_secs(30);
 /// How long typing has to rest before the server is asked to search too.
 const PAUSE: Duration = Duration::from_millis(250);
 /// How often a library is checked for changes while the app stays open.
@@ -66,6 +71,17 @@ pub enum Command {
     Gather(Gather),
     /// Asks for [`Event::Lyrics`] of a song.
     Lyrics(String),
+    /// Asks for [`Event::Groups`].
+    Groups,
+    /// For the group this device is in, or to get into one. Done in the order they were asked for.
+    Together(Ask),
+    /// Has the group play something. `on` has an episode followed by those after it.
+    PlayTogether {
+        items: Vec<Item>,
+        at: usize,
+        start: f64,
+        on: bool,
+    },
     /// Asks for [`Event::Devices`].
     Devices,
     /// Tells another device what to do.
@@ -111,6 +127,35 @@ pub enum Gather {
     By(String),
     /// Songs that go well with it.
     Mix(String),
+}
+
+/// A point in time that somebody else named, as far from now as this device can tell.
+#[derive(Clone, Copy, Debug)]
+pub struct Moment {
+    said: std::time::Instant,
+    ahead: f64,
+}
+
+impl Moment {
+    pub fn now() -> Self {
+        Self { said: std::time::Instant::now(), ahead: 0.0 }
+    }
+
+    /// Seconds until then; negative once it has passed.
+    pub fn left(&self) -> f64 {
+        self.ahead - self.said.elapsed().as_secs_f64()
+    }
+}
+
+fn now_ms() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |t| t.as_millis() as i64)
+}
+
+/// What goes to the group, one after the other.
+enum Joint {
+    Ask(Ask),
+    Play { items: Vec<Item>, at: usize, start: f64, on: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -376,6 +421,15 @@ pub enum Event {
         song: String,
         lines: Vec<LyricLine>,
     },
+    /// The groups there are to join, or why they can't be known.
+    Groups(Result<Vec<Group>, String>),
+    /// Queues and orders come as the two below.
+    Group(GroupNews),
+    /// What each entry of the queue is, in the same order.
+    GroupQueue(Vec<Item>, GroupQueue),
+    GroupOrder(GroupOrder, Moment),
+    /// The line to the server broke, and with it the group's.
+    GroupLost,
     /// Other devices that take orders from this user.
     Devices(Vec<jellyvision_api::Session>),
     /// Another device wants something done here. Playing comes as [`Event::PlayThese`].
@@ -555,6 +609,7 @@ struct Session {
     guide: Slot,
     reports: UnboundedSender<Due>,
     edits: UnboundedSender<(String, PlaylistEdit)>,
+    joint: UnboundedSender<Joint>,
     _sync: Slot,
     _art: Slot,
     _line: Slot,
@@ -583,6 +638,10 @@ struct Shared {
     /// Held from reading watched state out of the store until the interface has been told, or
     /// something read before a change could be told after it, and undo it on screen.
     telling: tokio::sync::Mutex<()>,
+    /// The last comparisons with the server's clock: how long each took, and how far ahead it is.
+    clock: Mutex<VecDeque<(i64, i64)>>,
+    /// This device is in a group, as far as it knows.
+    grouped: AtomicBool,
 }
 
 impl Core {
@@ -659,6 +718,8 @@ impl Core {
             refresh: Notify::new(),
             expired: Notify::new(),
             telling: tokio::sync::Mutex::default(),
+            clock: Mutex::default(),
+            grouped: AtomicBool::new(false),
         });
         let (mut sync, mut art, mut line) = (Slot::default(), Slot::default(), Slot::default());
         line.run(shared.clone().listen());
@@ -669,6 +730,8 @@ impl Core {
         tokio::spawn(shared.clone().send_reports(due));
         let (edits, asked) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(shared.clone().edit_playlists(asked));
+        let (joint, asked) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(shared.clone().stay_together(asked));
         self.session = Some(Session {
             shared,
             home: Slot::default(),
@@ -680,6 +743,7 @@ impl Core {
             guide: Slot::default(),
             reports,
             edits,
+            joint,
             _sync: sync,
             _art: art,
             _line: line,
@@ -899,6 +963,22 @@ impl Session {
                 let lines = shared.client.lyrics(&song).await.map(|l| l.lyrics).unwrap_or_default();
                 shared.out.send(Event::Lyrics { song, lines });
             }),
+            Command::Together(ask) => drop(self.joint.send(Joint::Ask(ask))),
+            Command::PlayTogether { items, at, start, on } => {
+                drop(self.joint.send(Joint::Play { items, at, start, on }));
+            }
+            Command::Groups => {
+                drop(tokio::spawn(async move {
+                    let found = shared.client.groups().await;
+                    let answer = match &found {
+                        Ok(_) => None,
+                        Err(ApiError::Status(403)) => Some("Your account isn't allowed to watch in groups.".into()),
+                        Err(e) => Some(e.to_string()),
+                    };
+                    let found = shared.heard(found).ok_or_else(|| answer.unwrap_or_default());
+                    shared.out.send(Event::Groups(found));
+                }));
+            }
             Command::Devices => {
                 drop(tokio::spawn(async move {
                     let found = shared.client.sessions().await;
@@ -1596,6 +1676,8 @@ impl Shared {
     async fn listen(self: Arc<Self>) {
         let mut retry = Duration::from_secs(5);
         let mut missed = false;
+        let (tell, told) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(self.clone().pass_on(told));
         loop {
             if let Ok(mut line) = self.client.socket().await {
                 // Without it others can't pick this app, which is no reason not to listen.
@@ -1605,7 +1687,12 @@ impl Shared {
                     self.refresh.notify_one();
                 }
                 retry = Duration::from_secs(5);
-                self.heed(&mut line).await;
+                self.heed(&mut line, &tell).await;
+                if self.grouped.swap(false, Ordering::SeqCst) {
+                    // What the others did meanwhile is anyone's guess, so this device is out.
+                    self.out.send(Event::GroupLost);
+                    let _ = self.client.ask(&Ask::Leave, 0).await;
+                }
             }
             // Some servers sit behind something that lets no such line through.
             tokio::time::sleep(retry).await;
@@ -1614,7 +1701,7 @@ impl Shared {
     }
 
     /// Returns once the server hung up, or has been silent for too long.
-    async fn heed(self: &Arc<Self>, line: &mut Socket) {
+    async fn heed(self: &Arc<Self>, line: &mut Socket, group: &UnboundedSender<(GroupNews, Moment)>) {
         let mut every = Duration::from_secs(30);
         let mut heard = Instant::now();
         let mut due = heard + every;
@@ -1637,6 +1724,13 @@ impl Shared {
                     due = Instant::now();
                 }
                 News::LibraryChanged => self.refresh.notify_one(),
+                News::Group(news) => {
+                    let when = match &news {
+                        GroupNews::Order(o) => self.moment(o.when),
+                        _ => Moment::now(),
+                    };
+                    drop(group.send((news, when)));
+                }
                 News::UserData(all) => {
                     let shared = self.clone();
                     drop(tokio::spawn(async move { shared.marked_elsewhere(all).await }));
@@ -1651,6 +1745,130 @@ impl Shared {
                 }
                 News::Order(order) => self.out.send(Event::Order(order)),
             }
+        }
+    }
+
+    // ---- Watching together ----
+
+    /// The server's clock, in milliseconds since 1970.
+    fn server_time(&self) -> i64 {
+        // The answer that took the least time says it best.
+        let clock = self.clock.lock().unwrap();
+        now_ms() + clock.iter().min_by_key(|c| c.0).map_or(0, |c| c.1)
+    }
+
+    fn moment(&self, when: i64) -> Moment {
+        Moment { ahead: (when - self.server_time()) as f64 / 1000.0, ..Moment::now() }
+    }
+
+    /// Compares clocks, and tells the server how far away this device is.
+    async fn compare_clocks(&self) {
+        let sent = now_ms();
+        let Ok((got, answered)) = self.client.time().await else { return };
+        let back = now_ms();
+        let trip = ((back - sent) - (answered - got)).max(0);
+        {
+            let mut clock = self.clock.lock().unwrap();
+            clock.push_back((trip, ((got - sent) + (answered - back)) / 2));
+            // Clocks drift, and networks change.
+            if clock.len() > 8 {
+                clock.pop_front();
+            }
+        }
+        let _ = self.client.ping(trip / 2).await;
+    }
+
+    async fn stay_together(self: Arc<Self>, mut asked: UnboundedReceiver<Joint>) {
+        let mut compare = Instant::now();
+        loop {
+            let ask = tokio::select! {
+                ask = asked.recv() => ask,
+                () = tokio::time::sleep_until(compare), if self.grouped.load(Ordering::SeqCst) => {
+                    self.compare_clocks().await;
+                    compare = Instant::now() + CLOCKS;
+                    continue;
+                }
+            };
+            let ask = match ask {
+                None => return,
+                Some(Joint::Ask(ask)) => ask,
+                Some(Joint::Play { items, at, start, on }) => self.to_play(items, at, start, on).await,
+            };
+            let entering = matches!(ask, Ask::New(_) | Ask::Join(_));
+            if entering {
+                // Before the first order arrives, which only means something with the right time.
+                for _ in 0..3 {
+                    self.compare_clocks().await;
+                }
+                compare = Instant::now() + CLOCKS;
+                self.grouped.store(true, Ordering::SeqCst);
+            }
+            let done = self.client.ask(&ask, self.server_time()).await;
+            if entering && done.is_err() || ask == Ask::Leave {
+                self.grouped.store(false, Ordering::SeqCst);
+            }
+            match (&done, &ask) {
+                (Ok(()), _) => {}
+                (Err(ApiError::Status(403)), Ask::New(_)) => {
+                    self.out.send(Event::Error("Your account isn't allowed to start groups.".into()));
+                }
+                (Err(ApiError::Status(403)), Ask::Join(_)) => {
+                    self.out.send(Event::Error("Your account isn't allowed to join groups.".into()));
+                }
+                // Only those in a group may ask it for something.
+                (Err(ApiError::Status(403)), _) => self.out.send(Event::Group(GroupNews::NotIn)),
+                (Err(_), Ask::Ready(_) | Ask::Buffering(_) | Ask::Ignore(_)) => {}
+                (Err(e), _) => self.out.send(Event::Error(format!("The group didn't get that: {e}"))),
+            }
+            self.heard(done);
+        }
+    }
+
+    /// An episode on its own goes on with those after it, as it does for one person: added later,
+    /// everybody's device would add them.
+    async fn to_play(&self, items: Vec<Item>, at: usize, start: f64, on: bool) -> Ask {
+        let mut ids: Vec<_> = items.iter().map(|i| i.id.clone()).collect();
+        if let [Item { kind: ItemKind::Episode, id, series_id: Some(series), .. }] = &items[..]
+            && on
+            && let Ok(all) = self.client.episodes(series).await
+        {
+            let rest = all.into_iter().map(|e| e.id).skip_while(|e| e != id).take(TOGETHER);
+            let rest: Vec<_> = rest.collect();
+            if !rest.is_empty() {
+                ids = rest;
+            }
+        }
+        Ask::Queue { items: ids, at, start }
+    }
+
+    /// One at a time: an order is of no use before the queue it is about.
+    async fn pass_on(self: Arc<Self>, mut news: UnboundedReceiver<(GroupNews, Moment)>) {
+        let mut known: HashMap<String, Item> = HashMap::new();
+        while let Some((news, when)) = news.recv().await {
+            let event = match news {
+                GroupNews::Queue(queue) => {
+                    let mut new: Vec<_> = queue.entries.iter().map(|e| e.1.clone()).collect();
+                    new.retain(|id| !known.contains_key(id));
+                    if !new.is_empty()
+                        && let Some(items) = self.heard(self.client.items_by_id(&new).await)
+                    {
+                        known.extend(items.into_iter().map(|i| (i.id.clone(), i)));
+                    }
+                    let item = |id: &String| {
+                        let unknown = || Item { id: id.clone(), name: "Unknown title".into(), ..Item::default() };
+                        known.get(id).cloned().unwrap_or_else(unknown)
+                    };
+                    Event::GroupQueue(queue.entries.iter().map(|e| item(&e.1)).collect(), queue)
+                }
+                GroupNews::Order(order) => Event::GroupOrder(order, when),
+                other => {
+                    if matches!(other, GroupNews::Left | GroupNews::NotIn | GroupNews::Gone | GroupNews::Denied) {
+                        self.grouped.store(false, Ordering::SeqCst);
+                    }
+                    Event::Group(other)
+                }
+            };
+            self.out.send(event);
         }
     }
 

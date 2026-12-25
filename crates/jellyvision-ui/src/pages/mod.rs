@@ -36,7 +36,10 @@ pub(crate) fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     s.full.set(cx.is_full_screen());
     let root = el().w_full().h_full().fill(s.theme.bg).directional_focus();
     let root = match (&s.watching, s.stage) {
-        (Some(w), _) if !w.music => root.child(player::view(s, w, room, cx.is_full_screen())),
+        (Some(w), _) if !w.music => {
+            let player = player::view(s, w, room, cx.is_full_screen());
+            root.child(player).children(s.meeting.as_ref().map(|m| crate::together::dialog(s, room, m)))
+        }
         (Some(w), _) if s.listening => root.child(music::full(s, w, room)),
         (_, Stage::Starting) => root,
         (_, Stage::SignIn) => root.child(sign_in::view(s, room)),
@@ -55,9 +58,11 @@ pub(crate) fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             root.child(page)
                 .child(rail(s, room))
                 .children(bar)
+                .children(crate::together::chip(s, room))
                 .children(s.adding.as_ref().map(|a| add_to::view(s, room, a)))
                 .children(live::open_dialog(s, room))
                 .children(s.casting.as_ref().map(|c| crate::remote::dialog(s, room, c)))
+                .children(s.meeting.as_ref().map(|m| crate::together::dialog(s, room, m)))
         }
     };
     match &s.notice {

@@ -9,6 +9,8 @@ mod paint;
 mod video;
 
 pub use serde_json::{Value, json};
+mod group;
+
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -47,6 +49,7 @@ struct State {
     timers: Mutex<Vec<(bool, Value)>>,
     /// Those listening on a socket.
     lines: Mutex<Vec<mpsc::Sender<String>>>,
+    group: Mutex<Option<group::Group>>,
     /// Another device somebody could control.
     television: Mutex<Value>,
 }
@@ -84,6 +87,7 @@ impl Server {
             entries: AtomicUsize::new(0),
             timers: Mutex::default(),
             lines: Mutex::default(),
+            group: Mutex::new(Some(group::Group::new("Film night", "Ada"))),
             television: Mutex::new(json!({
                 "Id": "session-tv", "UserName": "demo", "Client": "Jellyfin Android TV", "DeviceName": "Bedroom", "DeviceId": "tv",
                 "SupportsRemoteControl": true, "PlayState": { "IsPaused": false, "VolumeLevel": 60 },
@@ -124,6 +128,16 @@ impl Server {
         let mut lines = self.state.lines.lock().unwrap();
         lines.retain(|l| l.send(text.clone()).is_ok());
         lines.len()
+    }
+
+    /// Somebody else in the group does something, as if by a request to `SyncPlay/{what}`.
+    pub fn other(&self, who: &str, what: &str, body: &Value) {
+        self.state.group(who, what, body).expect("something a group understands");
+    }
+
+    /// What the group is doing, and where it is in it, in seconds.
+    pub fn group(&self) -> Option<(&'static str, f64)> {
+        self.state.group.lock().unwrap().as_ref().map(|g| (g.state, g.position() as f64 / 1e7))
     }
 
     pub fn is_favorite(&self, id: &str) -> bool {
@@ -325,6 +339,63 @@ impl State {
         }
     }
 
+    fn say(&self, all: Vec<(&'static str, Value)>) {
+        let lines = self.lines.lock().unwrap();
+        for (kind, data) in all {
+            let text = json!({ "MessageType": kind, "Data": data }).to_string();
+            for line in lines.iter() {
+                let _ = line.send(text.clone());
+            }
+        }
+    }
+
+    fn group(&self, who: &str, what: &str, body: &Value) -> Option<Value> {
+        let mut open = self.group.lock().unwrap();
+        // The app is only told once it has come in.
+        let us = |g: &group::Group| g.people.iter().any(|p| p == group::US);
+        match what {
+            "Ping" => {}
+            "New" => {
+                let g = open.insert(group::Group::new(body["GroupName"].as_str()?, who));
+                self.say(vec![group::Group::update("GroupJoined", g.info())]);
+            }
+            "Join" => {
+                let Some(g) = open.as_mut().filter(|_| body["GroupId"] == "group1") else {
+                    self.say(vec![group::Group::update("GroupDoesNotExist", json!(""))]);
+                    return Some(Value::Null);
+                };
+                g.people.push(who.into());
+                if who == group::US {
+                    let mut all = vec![group::Group::update("GroupJoined", g.info())];
+                    all.extend(g.welcome(who));
+                    self.say(all);
+                } else {
+                    self.say(vec![group::Group::update("UserJoined", json!(who))]);
+                }
+            }
+            "Leave" => {
+                let g = open.as_mut()?;
+                let heard = us(g);
+                g.people.retain(|p| p != who);
+                if heard {
+                    let kind = if who == group::US { "GroupLeft" } else { "UserLeft" };
+                    self.say(vec![group::Group::update(kind, json!(who))]);
+                }
+                if g.people.is_empty() {
+                    *open = None;
+                }
+            }
+            _ => {
+                let g = open.as_mut()?;
+                let all = g.act(who, what, body)?;
+                if us(g) {
+                    self.say(all);
+                }
+            }
+        }
+        Some(Value::Null)
+    }
+
     fn answer(&self, r: &Request) -> Option<Value> {
         let parts: Vec<&str> = r.path.trim_matches('/').split('/').collect();
         let auth =
@@ -498,6 +569,14 @@ impl State {
                 drop(marks);
                 self.pick(|i| i["Id"] == *id).pop()?["UserData"].clone()
             }
+            ("GET", ["GetUtcTime"]) => {
+                let now = group::stamp(group::now());
+                json!({ "RequestReceptionTime": now, "ResponseTransmissionTime": now })
+            }
+            ("GET", ["SyncPlay", "List"]) => {
+                json!(self.group.lock().unwrap().iter().map(group::Group::info).collect::<Vec<_>>())
+            }
+            ("POST", ["SyncPlay", what]) => self.group(group::US, what, &r.body)?,
             ("GET", ["Sessions"]) => json!([self.television.lock().unwrap().clone()]),
             ("POST", ["Sessions", "session-tv", rest @ ..]) => {
                 let mut tv = self.television.lock().unwrap();
