@@ -1,3 +1,4 @@
+use crate::art;
 use crate::format;
 use crate::icons::*;
 use crate::parts::Room;
@@ -189,7 +190,7 @@ fn bottom(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
         .linear_gradient(PI, [(0.0, Color::srgb(0).alpha(0.0)), (1.0, Color::srgb(0).alpha(0.82))])
         .transition(Transition::opacity())
         .children(compact.then(clock))
-        .child(scrub(w, inner))
+        .child(scrub(s, w, inner, compact))
         .child(row().w_full().justify_between().items_center().child(left).child(right))
         .children(w.menu.map(|m| menu(s, w, m, room)))
 }
@@ -242,39 +243,90 @@ fn slider(key: &str, label: &str, w: f32, part: f32, ahead: f32, marks: Vec<El>)
         )
 }
 
-fn scrub(w: &Watching, width: f32) -> El {
+/// What is at the moment the pointer is on: its picture if the server has made some, its chapter
+/// and its time.
+fn preview(s: &Ui, w: &Watching, width: f32, compact: bool) -> Option<El> {
+    let at = w.scrub.or(w.hover).filter(|_| w.menu.is_none() && w.duration() > 0.0)?;
+    let wide = 240.0_f32.min(width * 0.5);
+    let found = w.playback.as_ref().and_then(|p| art::preview(&p.item, &p.source, at, wide * s.density.get()));
+    let still = found.map(|(image, t, column, row)| {
+        let high = (wide * t.height as f32 / t.width as f32).round();
+        let sheet = s.art.get(&s.engine, &image, s.frame.get()).map(|ready| {
+            el().key("preview-sheet")
+                .pin(Some(-wide * column as f32), Some(-high * row as f32), None, None)
+                .size(wide * t.tile_width as f32, high * t.tile_height as f32)
+                .pixels_fit(ready.pixels(), SurfaceFit::Fill)
+        });
+        el().key("preview-picture").size(wide, high).clip_rounded(8.0).fill(white(0.08)).children(sheet)
+    });
+    let chapter = w.chapters().into_iter().rev().find(|c| c.0 <= at).map(|c| c.1);
+    let x = width * (at / w.duration()) as f32;
+    Some(
+        col()
+            .key("preview")
+            .pin(Some((x - wide / 2.0).clamp(0.0, width - wide)), None, None, Some(if compact { 58.0 } else { 30.0 }))
+            .w(wide)
+            .gap(5.0)
+            .items_center()
+            .inert()
+            .a11y_hidden()
+            .children(still)
+            .children(chapter.map(|c| text(c).font(font::META).color(white(0.85)).max_w(wide).truncate()))
+            .child(text(format::clock(at)).font(font::TIME).color(white(1.0))),
+    )
+}
+
+fn scrub(s: &Ui, w: &Watching, width: f32, compact: bool) -> El {
     let (time, duration) = (w.time(), w.duration());
     let part = |t: f64| if duration > 0.0 { (t / duration) as f32 } else { 0.0 };
     let gaps = w.chapters().into_iter().map(|(at, _)| part(at)).filter(|p| *p > 0.0 && *p < 1.0).map(|p| {
         el().pin(Some(width * p - 1.0), Some(12.0), None, None).size(2.0, 4.0).fill(Color::srgb(0)).a11y_hidden()
     });
-    slider("player-scrub", "Position", width, part(time), part(w.status.buffered), gaps.collect())
-        .range_value(time, 0.0, duration.max(1.0))
-        .a11y_value(format!("{} of {}", format::clock(time), format::clock(duration)))
-        .on_step(|s: &mut Ui, steps, tx| s.skip(f64::from(steps) * 10.0, tx))
-        .on_set_value(|s: &mut Ui, to, _| s.seek(to, true))
-        .on_drag(move |s: &mut Ui, d: &mut Drag, tx| {
-            let Some(w) = &mut s.watching else { return };
-            let to = f64::from((d.x / d.w).clamp(0.0, 1.0)) * w.duration();
-            match d.phase {
-                Press::Up => {
-                    w.scrub = None;
-                    if !d.cancelled() {
-                        w.status.time = to;
-                        s.seek(to, true);
-                    }
-                }
-                _ => {
-                    // Nearby pictures while the hand moves; the exact one when it lets go.
-                    let far = w.scrub.is_none_or(|at| (at - to).abs() > w.duration() / 400.0);
-                    if far {
-                        w.scrub = Some(to);
-                        s.seek(to, false);
-                    }
-                    tx.instant();
+    slider(
+        "player-scrub",
+        "Position",
+        width,
+        part(time),
+        part(w.status.buffered),
+        gaps.chain(preview(s, w, width, compact)).collect(),
+    )
+    .range_value(time, 0.0, duration.max(1.0))
+    .a11y_value(format!("{} of {}", format::clock(time), format::clock(duration)))
+    .on_step(|s: &mut Ui, steps, tx| s.skip(f64::from(steps) * 10.0, tx))
+    .on_set_value(|s: &mut Ui, to, _| s.seek(to, true))
+    .on_pointer_move_local(|s: &mut Ui, p, tx| {
+        let duration = s.watching.as_ref().map_or(0.0, Watching::duration);
+        s.hover(Some(f64::from((p.x / p.w).clamp(0.0, 1.0)) * duration), tx);
+    })
+    .on_hover_change(|s: &mut Ui, inside, tx| {
+        if !inside {
+            s.hover(None, tx);
+        }
+    })
+    .on_drag(move |s: &mut Ui, d: &mut Drag, tx| {
+        let Some(w) = &mut s.watching else { return };
+        let to = f64::from((d.x / d.w).clamp(0.0, 1.0)) * w.duration();
+        match d.phase {
+            Press::Up => {
+                w.scrub = None;
+                // A finger that let go isn't over the bar any more, and says nothing about it.
+                w.hover = None;
+                if !d.cancelled() {
+                    w.status.time = to;
+                    s.seek(to, true);
                 }
             }
-        })
+            _ => {
+                // Nearby pictures while the hand moves; the exact one when it lets go.
+                let far = w.scrub.is_none_or(|at| (at - to).abs() > w.duration() / 400.0);
+                if far {
+                    w.scrub = Some(to);
+                    s.seek(to, false);
+                }
+                tx.instant();
+            }
+        }
+    })
 }
 
 fn volume(s: &Ui, w: &Watching) -> El {

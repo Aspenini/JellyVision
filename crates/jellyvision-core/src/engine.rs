@@ -187,7 +187,8 @@ pub struct Playback {
     pub method: PlayMethod,
     /// The episode after this one.
     pub next: Option<Item>,
-    source: String,
+    /// Which of the item's versions this is.
+    pub source: String,
     session: Option<String>,
 }
 

@@ -162,6 +162,10 @@ fn serve(mut stream: TcpStream, state: &State) -> std::io::Result<()> {
         let words = b"1\n00:00:00,000 --> 02:00:00,000\nThe sea keeps its own time.\n";
         return reply(&mut stream, "200 OK", "text/plain", words);
     }
+    if let Some((_, sheet)) = request.path.split_once("/Trickplay/320/") {
+        let sheet = sheet.trim_end_matches(".jpg").parse().unwrap_or(0);
+        return reply(&mut stream, "200 OK", "image/png", &paint::sheet(sheet));
+    }
     // A converted video is the same one, under the address real servers use for them.
     if request.method == "GET" && request.path.to_lowercase().starts_with("/videos/") {
         let id = request.path.split('/').nth(2).unwrap_or_default();
@@ -376,6 +380,12 @@ fn convert(source: &mut Value, id: &str, session: &str, body: &Value) {
 }
 
 /// The same films every time, so tests and renders can be compared.
+/// A picture every ten seconds, a hundred to a sheet, as the server makes them.
+fn trickplay(id: &str) -> Value {
+    json!({ id: { "320": { "Width": 320, "Height": 180, "TileWidth": 10, "TileHeight": 10,
+        "ThumbnailCount": 720, "Interval": 10_000, "Bandwidth": 1000 } } })
+}
+
 fn catalogue(movies: usize) -> Vec<Value> {
     const FIRST: [&str; 20] = [
         "Silent",
@@ -473,7 +483,7 @@ fn catalogue(movies: usize) -> Vec<Value> {
         let id = format!("movie{n:05}");
         let extra = json!({
             "Type": "Movie", "RunTimeTicks": (80 + n as i64 * 13 % 75) * 60 * TICKS, "Taglines": ["Some maps lead home."],
-            "MediaSources": sources(&id), "Chapters": chapters,
+            "MediaSources": sources(&id), "Chapters": chapters, "Trickplay": trickplay(&id),
         });
         let mut film = with(common(&id, &title(n), n), extra);
         // Some have a subtitle file beside them that doesn't say what language it is in.
@@ -507,6 +517,7 @@ fn catalogue(movies: usize) -> Vec<Value> {
                     "IndexNumber": episode, "ParentIndexNumber": season, "RunTimeTicks": (42 + episode as i64) * 60 * TICKS,
                     "ParentBackdropItemId": series, "ParentBackdropImageTags": ["b1"], "SeriesPrimaryImageTag": "t1",
                     "BackdropImageTags": [], "MediaSources": sources(&id), "Chapters": chapters,
+                    "Trickplay": trickplay(&id),
                 });
                 all.push(with(common(&id, &title, episode + s), extra));
             }

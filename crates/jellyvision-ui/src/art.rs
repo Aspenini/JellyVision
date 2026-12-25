@@ -1,6 +1,7 @@
 //! Artwork on its way from the engine to the screen, with a bound on what stays in memory.
 
 use bytes::Bytes;
+use jellyvision_core::api::Trickplay;
 use jellyvision_core::{Command, Engine, ImageKind, ImageRef, Item, ItemKind};
 use rune::{Image, ImageCache, Waker};
 use std::cell::RefCell;
@@ -112,6 +113,16 @@ impl Art {
 fn image(item: &str, kind: ImageKind, tag: &str, width: f32) -> ImageRef {
     let width = WIDTHS.into_iter().find(|w| *w as f32 >= width * 0.9).unwrap_or(3840);
     ImageRef { item: item.into(), kind, tag: tag.into(), width }
+}
+
+/// The sheet with the small picture of a moment, and where in the sheet that is.
+pub fn preview(item: &Item, source: &str, at: f64, width: f32) -> Option<(ImageRef, Trickplay, u32, u32)> {
+    let sizes = item.trickplay.get(source)?;
+    let fits = sizes.values().filter(|t| t.width as f32 >= width * 0.9).min_by_key(|t| t.width);
+    let one = fits.or_else(|| sizes.values().max_by_key(|t| t.width))?;
+    let (sheet, column, row) = one.at(at)?;
+    let kind = ImageKind::Trickplay { sheet, interval: one.interval };
+    Some((ImageRef { item: item.id.clone(), kind, tag: source.into(), width: one.width }, one.clone(), column, row))
 }
 
 /// `width` is in real pixels, as in all of these.

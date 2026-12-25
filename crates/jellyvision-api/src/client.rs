@@ -13,7 +13,7 @@ use std::time::Duration;
 const LIST_FIELDS: &str = "SortName,Overview,Genres,DateCreated,ParentId,ChildCount";
 /// What a detail page needs on top.
 const DETAIL_FIELDS: &str =
-    "SortName,Overview,Genres,DateCreated,ParentId,ChildCount,People,Taglines,MediaSources,Chapters";
+    "SortName,Overview,Genres,DateCreated,ParentId,ChildCount,People,Taglines,MediaSources,Chapters,Trickplay";
 
 /// How this installation introduces itself to the server.
 #[derive(Clone, Debug)]
@@ -292,6 +292,11 @@ impl Client {
     }
 
     pub async fn image(&self, image: &ImageRef) -> Result<Bytes, ApiError> {
+        if let crate::ImageKind::Trickplay { sheet, .. } = image.kind {
+            let path = format!("Videos/{}/Trickplay/{}/{sheet}.jpg", image.item, image.width);
+            let request = self.request(Method::GET, &path)?.query(&[("mediaSourceId", &*image.tag)]);
+            return Ok(request.send().await?.error_for_status()?.bytes().await?);
+        }
         let width = image.width.to_string();
         // Logos need their transparency; everything else is smallest as WebP.
         let format = if image.kind == crate::ImageKind::Logo { "Png" } else { "Webp" };

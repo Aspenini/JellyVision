@@ -48,11 +48,37 @@ pub fn picture(id: &str, kind: &str, width: u32) -> Vec<u8> {
             rgb.extend(c.map(|c| (c.clamp(0.0, 1.0) * 255.0) as u8));
         }
     }
+    png(width, height, &rgb)
+}
+
+/// A hundred small pictures, each a plain colour that goes round the wheel, with a white bar as
+/// long as the picture is far along its row.
+pub fn sheet(sheet: u32) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(3200 * 1800 * 3);
+    for row in 0..10 {
+        // One line of each kind, repeated: pixel by pixel this takes seconds in a debug build.
+        let line = |bar: bool| -> Vec<u8> {
+            let one = |column: u32| {
+                let color = hue(((sheet * 100 + row * 10 + column) * 37 % 100) as f32 / 100.0, 0.6, 0.4);
+                let white = if bar { column as usize * 32 } else { 0 };
+                let mut line = [255; 3].repeat(white);
+                line.extend(color.map(|c| (c * 255.0) as u8).repeat(320 - white));
+                line
+            };
+            (0..10).flat_map(one).collect()
+        };
+        rgb.extend(line(false).repeat(150));
+        rgb.extend(line(true).repeat(30));
+    }
+    png(3200, 1800, &rgb)
+}
+
+fn png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, width, height);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_compression(png::Compression::Fast);
-    let written = encoder.write_header().and_then(|mut w| w.write_image_data(&rgb));
+    let written = encoder.write_header().and_then(|mut w| w.write_image_data(rgb));
     written.expect("writing to memory doesn't fail");
     out
 }

@@ -371,8 +371,16 @@ fn watching_an_episode_from_controls_to_the_next_one() {
     t.press(Key::Right);
     assert_eq!(t.player.last(), "seek 210 true");
 
-    // The scrub bar follows the pointer loosely and lands exactly.
+    // The scrub bar shows what is under the pointer, follows it loosely and lands exactly.
     let [x, y, w, h] = t.rect("player-scrub").unwrap();
+    t.rt.pointer_move(x + w * 0.4, y + h / 2.0);
+    t.pass(0.1);
+    assert!(t.has("preview-picture") && t.says("A map") && t.says("18:00"));
+    // Without a renderer nothing is ever decoded, so that it is asked for is all to see here.
+    t.until("the sheet it is on", |t| t.server.count("GET /Videos/series000s1e4/Trickplay/320/1.jpg") == 1);
+    t.rt.pointer_move(x + w * 0.4, y - 300.0);
+    t.pass(0.1);
+    assert!(!t.has("preview"));
     t.rt.pointer_move(x + w * 0.2, y + h / 2.0);
     t.rt.pointer_down(x + w * 0.2, y + h / 2.0);
     t.rt.frame(0.016);

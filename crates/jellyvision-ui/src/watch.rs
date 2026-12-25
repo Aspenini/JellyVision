@@ -48,6 +48,8 @@ pub(crate) struct Watching {
     pub status: Status,
     /// Set while the scrub bar is held.
     pub scrub: Option<f64>,
+    /// The moment under the pointer while it is over the scrub bar.
+    pub hover: Option<f64>,
     pub menu: Option<Menu>,
     pub error: Option<String>,
     pub controls: bool,
@@ -71,6 +73,7 @@ impl Watching {
             playback: None,
             status: Status { phase: Phase::Loading, ..Status::default() },
             scrub: None,
+            hover: None,
             menu: None,
             error: None,
             controls: true,
@@ -392,16 +395,32 @@ impl Ui {
         tx.focus_when_shown("play", false);
     }
 
-    pub(crate) fn show_controls(&mut self, tx: &mut Tx) {
-        let until = self.clock + CONTROLS;
-        let Some(w) = &mut self.watching else { return };
-        w.controls_until = until;
-        if std::mem::replace(&mut w.controls, true) {
+    /// The pointer went along the scrub bar, or left it.
+    pub(crate) fn hover(&mut self, at: Option<f64>, tx: &mut Tx) {
+        let shown = self.keep_controls(tx);
+        let same = self.watching.as_mut().is_none_or(|w| std::mem::replace(&mut w.hover, at) == at);
+        if shown && same {
             tx.live_only();
-        } else {
+        }
+    }
+
+    pub(crate) fn show_controls(&mut self, tx: &mut Tx) {
+        if self.keep_controls(tx) {
+            tx.live_only();
+        }
+    }
+
+    /// Whether they were there already, so that nothing visible changed.
+    fn keep_controls(&mut self, tx: &mut Tx) -> bool {
+        let until = self.clock + CONTROLS;
+        let Some(w) = &mut self.watching else { return false };
+        w.controls_until = until;
+        let shown = std::mem::replace(&mut w.controls, true);
+        if !shown {
             tx.set_cursor(None);
         }
         tx.wake_after(Duration::from_secs_f64(CONTROLS));
+        shown
     }
 
     pub(crate) fn toggle_pause(&mut self, tx: &mut Tx) {

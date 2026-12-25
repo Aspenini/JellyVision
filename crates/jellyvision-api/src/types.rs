@@ -4,7 +4,7 @@
 //! things out, and one missing field must never cost the user a whole page.
 
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Jellyfin counts time in 100 ns ticks.
 pub const TICKS_PER_SECOND: i64 = 10_000_000;
@@ -227,6 +227,36 @@ pub struct Item {
     pub user_data: UserData,
     #[serde(deserialize_with = "or_default")]
     pub chapters: Vec<Chapter>,
+    /// Small pictures from all along the video, by media source and by width.
+    #[serde(deserialize_with = "or_default")]
+    pub trickplay: BTreeMap<String, BTreeMap<String, Trickplay>>,
+}
+
+/// Small pictures taken at even steps, many to a sheet.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Trickplay {
+    pub width: u32,
+    pub height: u32,
+    /// How many pictures a sheet has across, and down.
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub thumbnail_count: u32,
+    /// Milliseconds from one to the next.
+    pub interval: u32,
+}
+
+impl Trickplay {
+    /// The sheet for a moment, and the column and row in it.
+    pub fn at(&self, seconds: f64) -> Option<(u32, u32, u32)> {
+        let sheet = self.tile_width.checked_mul(self.tile_height).filter(|n| *n > 0)?;
+        if self.width == 0 || self.height == 0 || self.interval == 0 || self.thumbnail_count == 0 {
+            return None;
+        }
+        let n = (seconds.max(0.0) * 1000.0 / f64::from(self.interval)) as u32;
+        let n = n.min(self.thumbnail_count - 1);
+        Some((n / sheet, n % sheet % self.tile_width, n % sheet / self.tile_width))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -370,6 +400,12 @@ pub enum ImageKind {
     Backdrop,
     Thumb,
     Logo,
+    /// A sheet of a video's small pictures, taken every so many milliseconds. It has no tag of
+    /// its own: the one in [`ImageRef`] is the media source's id.
+    Trickplay {
+        sheet: u32,
+        interval: u32,
+    },
 }
 
 impl ImageKind {
@@ -379,6 +415,7 @@ impl ImageKind {
             Self::Backdrop => "Backdrop",
             Self::Thumb => "Thumb",
             Self::Logo => "Logo",
+            Self::Trickplay { .. } => "Trickplay",
         }
     }
 }
@@ -391,4 +428,20 @@ pub struct ImageRef {
     pub kind: ImageKind,
     pub tag: String,
     pub width: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_pictures_are_found_on_their_sheet() {
+        let (width, height, interval) = (320, 180, 10_000);
+        let t = Trickplay { width, height, tile_width: 10, tile_height: 10, thumbnail_count: 150, interval };
+        assert_eq!(t.at(0.0), Some((0, 0, 0)));
+        assert_eq!(t.at(129.9), Some((0, 2, 1)));
+        assert_eq!(t.at(1000.0), Some((1, 0, 0)));
+        assert_eq!(t.at(1e9), Some((1, 9, 4)), "the last one goes on to the end");
+        assert_eq!(Trickplay::default().at(5.0), None);
+    }
 }
