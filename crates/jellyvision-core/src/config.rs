@@ -92,6 +92,15 @@ pub struct Config {
     pub even_volume: bool,
     /// Seconds the sound comes after the picture, for screens and receivers that take their time.
     pub audio_delay: f64,
+    /// `1.0` is as they were made.
+    pub subtitle_size: f64,
+    /// How far down the picture they stand, in percent.
+    pub subtitle_position: u8,
+    /// Empty for the player's choice.
+    pub subtitle_font: String,
+    /// `#RRGGBB`
+    pub subtitle_color: String,
+    pub subtitle_box: bool,
     pub artwork_limit_mb: u64,
 }
 
@@ -116,6 +125,11 @@ impl Default for Config {
             speakers: 0,
             even_volume: false,
             audio_delay: 0.0,
+            subtitle_size: 1.0,
+            subtitle_position: 100,
+            subtitle_font: String::new(),
+            subtitle_color: "#FFFFFF".into(),
+            subtitle_box: false,
             artwork_limit_mb: 1024,
         }
     }
@@ -132,6 +146,9 @@ impl Config {
         config.scale = if config.scale.is_finite() { config.scale.clamp(0.75, 2.5) } else { 1.0 };
         config.volume = if config.volume.is_finite() { config.volume.clamp(0.0, 150.0) } else { 100.0 };
         config.audio_delay = if config.audio_delay.is_finite() { config.audio_delay.clamp(-5.0, 5.0) } else { 0.0 };
+        config.subtitle_size =
+            if config.subtitle_size.is_finite() { config.subtitle_size.clamp(0.25, 4.0) } else { 1.0 };
+        config.subtitle_position = config.subtitle_position.min(100);
         config.artwork_limit_mb = config.artwork_limit_mb.clamp(64, 65_536);
         if config.device_id.is_empty() {
             config.device_id = new_id();

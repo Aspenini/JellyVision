@@ -545,6 +545,11 @@ fn preferences(c: &Config) -> Preferences {
         speakers: c.speakers,
         even_volume: c.even_volume,
         audio_delay: c.audio_delay,
+        subtitle_size: c.subtitle_size,
+        subtitle_position: c.subtitle_position,
+        subtitle_font: c.subtitle_font.clone(),
+        subtitle_color: c.subtitle_color.clone(),
+        subtitle_box: c.subtitle_box,
     }
 }
 

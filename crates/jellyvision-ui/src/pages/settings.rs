@@ -34,6 +34,13 @@ const PASSTHROUGH: [(&str, &str); 5] = [
     ("dts-hd", "DTS-HD"),
 ];
 const SPEAKERS: [(u8, &str); 4] = [(0, "Automatic"), (2, "Stereo"), (6, "5.1"), (8, "7.1")];
+const SUBTITLE_SIZES: [(f64, &str); 5] =
+    [(0.7, "Small"), (1.0, "Normal"), (1.3, "Large"), (1.7, "Larger"), (2.2, "Huge")];
+const SUBTITLE_PLACES: [(u8, &str); 4] = [(100, "Bottom"), (92, "Higher"), (84, "Higher still"), (8, "Top")];
+/// Found on Windows and macOS; elsewhere the system has something close.
+const SUBTITLE_FONTS: [&str; 6] = ["", "Arial", "Verdana", "Trebuchet MS", "Georgia", "Courier New"];
+const SUBTITLE_COLORS: [(&str, &str); 4] =
+    [("#FFFFFF", "White"), ("#C8C8C8", "Grey"), ("#FFE44D", "Yellow"), ("#7FE9FF", "Light blue")];
 const ON_OFF: [(bool, &str); 2] = [(true, "On"), (false, "Off")];
 const CACHES: [(u64, &str); 4] = [(256, "256 MB"), (1024, "1 GB"), (4096, "4 GB"), (16_384, "16 GB")];
 
@@ -106,6 +113,38 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
             "Skip intros",
             "Where the server has marked them. Off shows a button instead.",
             on_off("intros", "Skip intros", c.skip_intros, |c, on| c.skip_intros = on),
+        ))
+        .child(heading("Subtitles"))
+        .child(line(
+            "Text size",
+            "How they look counts for text. Subtitles made of pictures can only be moved and resized.",
+            choices(s, "subtitle-size", "Text size", &SUBTITLE_SIZES, c.subtitle_size, |s, v, _| {
+                s.configure(|c| c.subtitle_size = v)
+            }),
+        ))
+        .child(line(
+            "Position",
+            "",
+            choices(s, "subtitle-place", "Position", &SUBTITLE_PLACES, c.subtitle_position, |s, v, _| {
+                s.configure(|c| c.subtitle_position = v)
+            }),
+        ))
+        .child(line("Font", "", {
+            let names: Vec<_> =
+                SUBTITLE_FONTS.iter().map(|f| (*f, if f.is_empty() { "Automatic" } else { *f })).collect();
+            let now = SUBTITLE_FONTS.iter().find(|f| **f == c.subtitle_font).copied().unwrap_or("?");
+            choices(s, "subtitle-font", "Font", &names, now, |s, v, _| s.configure(|c| c.subtitle_font = v.into()))
+        }))
+        .child(line("Colour", "", {
+            let now = SUBTITLE_COLORS.iter().find(|x| x.0 == c.subtitle_color).map_or("?", |x| x.0);
+            choices(s, "subtitle-color", "Colour", &SUBTITLE_COLORS, now, |s, v, _| {
+                s.configure(|c| c.subtitle_color = v.into())
+            })
+        }))
+        .child(line(
+            "On a dark box",
+            "Easier to read over busy pictures.",
+            on_off("subtitle-box", "On a dark box", c.subtitle_box, |c, on| c.subtitle_box = on),
         ))
         .child(heading("Sound"))
         .child(line("Sound device", "", devices(s)))

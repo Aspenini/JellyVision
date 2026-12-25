@@ -101,6 +101,9 @@ impl Player for Fake {
             s.tracks = tracks.into();
         });
     }
+    fn set_subtitle_delay(&mut self, seconds: f64) {
+        self.did(format!("subtitles {seconds}"));
+    }
     fn prefer(&mut self, p: &Preferences) {
         self.did(format!("prefer {p:?}"));
     }
@@ -526,6 +529,40 @@ fn sound_settings_reach_the_player_and_stay() {
     t.click("audio-delay-less");
     t.click("audio-delay-less");
     assert!(t.player.last().contains("audio_delay: 0.0") && t.says("0 s"));
+}
+
+#[test]
+fn subtitles_take_their_look_from_the_settings_and_their_timing_from_the_video() {
+    let mut t = Test::home();
+    t.click("rail-page-settings");
+    for (key, sent) in [
+        ("subtitle-size-Large", "subtitle_size: 1.3"),
+        ("subtitle-place-Top", "subtitle_position: 8"),
+        ("subtitle-font-Georgia", r#"subtitle_font: "Georgia""#),
+        ("subtitle-color-Yellow", r##"subtitle_color: "#FFE44D""##),
+        ("subtitle-box-On", "subtitle_box: true"),
+    ] {
+        t.show(key);
+        t.click(key);
+        assert!(t.player.last().contains(sent), "{key}: {}", t.player.last());
+    }
+    t.click("rail-page-home");
+    t.until("home", |t| t.has("play"));
+    t.rt.wheel(640.0, 400.0, 9000.0);
+    t.play_next_up();
+    t.click("player-subtitles");
+    assert!(!t.has("subtitle-delay"), "nothing to move while they are off");
+    t.click("track-1");
+    t.click("player-subtitles");
+    t.click("subtitle-delay-less");
+    assert_eq!(t.player.last(), "subtitles -0.1");
+    t.press(Key::Text("h".into()));
+    t.press(Key::Text("h".into()));
+    assert_eq!(t.player.last(), "subtitles 0.1");
+    assert!(t.says("Subtitles +0.10 s"));
+    t.press(Key::Text("n".into()));
+    t.until("the next episode", |t| t.rt.state.watching.as_ref().is_some_and(|w| w.id == "series000s1e5"));
+    assert_eq!(t.rt.state.watching.as_ref().unwrap().subtitle_delay, 0.0, "another file, another timing");
 }
 
 #[test]

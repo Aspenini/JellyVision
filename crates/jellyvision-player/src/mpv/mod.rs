@@ -193,6 +193,12 @@ impl MpvPlayer {
         self.tell("audio-channels", speakers.into());
         self.tell("af", if p.even_volume { EVEN.into() } else { String::new() });
         self.tell("audio-delay", format!("{:.3}", p.audio_delay));
+        self.tell("sub-scale", format!("{:.2}", p.subtitle_size));
+        self.tell("sub-pos", p.subtitle_position.to_string());
+        self.tell("sub-font", if p.subtitle_font.is_empty() { "sans-serif".into() } else { p.subtitle_font });
+        self.tell("sub-color", p.subtitle_color);
+        self.tell("sub-border-style", if p.subtitle_box { "background-box" } else { "outline-and-shadow" }.into());
+        self.tell("sub-back-color", if p.subtitle_box { "#C0000000" } else { "#00000000" }.into());
     }
 
     /// What libmpv itself says about one of its properties. Waits for it, so not for the UI.
@@ -244,6 +250,7 @@ impl Player for MpvPlayer {
         core.set("slang", &media.subtitle_languages.join(","));
         core.set("aid", "auto");
         core.set("sid", if media.show_subtitles { "auto" } else { "no" });
+        core.set("sub-delay", &format!("{:.3}", media.subtitle_delay));
         core.set("speed", "1");
         core.set("pause", "no");
         core.command(&["loadfile", &media.url, "replace"]);
@@ -290,6 +297,10 @@ impl Player for MpvPlayer {
     fn prefer(&mut self, preferences: &Preferences) {
         self.preferences = preferences.clone();
         self.tell_preferences();
+    }
+
+    fn set_subtitle_delay(&mut self, seconds: f64) {
+        self.core.set("sub-delay", &format!("{seconds:.3}"));
     }
 
     fn select(&mut self, kind: TrackKind, track: Option<i64>) {

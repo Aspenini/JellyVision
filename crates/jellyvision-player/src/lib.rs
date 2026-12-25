@@ -31,6 +31,8 @@ pub struct Media {
     pub subtitle_languages: Vec<String>,
     /// Off keeps subtitles hidden until the user picks one.
     pub show_subtitles: bool,
+    /// Seconds they come after the sound; negative for before.
+    pub subtitle_delay: f64,
 }
 
 #[derive(Clone, Default)]
@@ -106,8 +108,8 @@ pub struct Device {
     pub name: String,
 }
 
-/// How everything played should sound.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// How everything played should sound and read.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Preferences {
     /// A [`Device::id`]. Empty, or one that isn't there now, leaves it to the system.
     pub device: String,
@@ -121,6 +123,34 @@ pub struct Preferences {
     pub even_volume: bool,
     /// Seconds the sound comes after the picture; negative for before.
     pub audio_delay: f64,
+    /// `1.0` is as the subtitles were made.
+    pub subtitle_size: f64,
+    /// How far down the picture they stand, in percent.
+    pub subtitle_position: u8,
+    /// A font of this computer; empty for the player's own choice. Styled subtitles bring theirs.
+    pub subtitle_font: String,
+    /// `#RRGGBB`
+    pub subtitle_color: String,
+    /// On a dark box, for pictures too busy for an outline.
+    pub subtitle_box: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            device: String::new(),
+            passthrough: Vec::new(),
+            exclusive: false,
+            speakers: 0,
+            even_volume: false,
+            audio_delay: 0.0,
+            subtitle_size: 1.0,
+            subtitle_position: 100,
+            subtitle_font: String::new(),
+            subtitle_color: "#FFFFFF".into(),
+            subtitle_box: false,
+        }
+    }
 }
 
 impl Status {
@@ -165,6 +195,8 @@ pub trait Player: Send {
     fn set_speed(&mut self, speed: f64);
     /// Counts for what is playing and for everything after it.
     fn prefer(&mut self, preferences: &Preferences);
+    /// For what is playing now; see [`Media::subtitle_delay`].
+    fn set_subtitle_delay(&mut self, seconds: f64);
     /// `None` turns the kind off.
     fn select(&mut self, kind: TrackKind, track: Option<i64>);
     /// The size the video is shown at, in pixels. Frames are never drawn larger than this.

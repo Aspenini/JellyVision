@@ -136,7 +136,7 @@ fn volume_and_mute_belong_to_the_user_not_the_video() {
 
 /// Every value has to be one libmpv takes; it says nothing when one isn't, and plays on.
 #[test]
-fn sound_can_be_shaped_while_it_plays() {
+fn sound_and_subtitles_can_be_shaped_while_playing() {
     let Some((mut p, _)) = player() else { return };
     let prefer = Preferences {
         device: "wasapi/{gone}".into(),
@@ -145,15 +145,28 @@ fn sound_can_be_shaped_while_it_plays() {
         speakers: 6,
         even_volume: false,
         audio_delay: -0.25,
+        subtitle_size: 1.3,
+        subtitle_position: 84,
+        subtitle_font: "Georgia".into(),
+        subtitle_color: "#FFE44D".into(),
+        subtitle_box: true,
     };
     p.prefer(&prefer);
-    p.load(&Media { url: "av://lavfi:sine=duration=20".into(), ..Default::default() });
+    let url = "av://lavfi:sine=duration=20".into();
+    p.load(&Media { url, subtitle_delay: 1.5, ..Default::default() });
     wait(&p, "sound", |s| s.phase == Phase::Playing && s.time > 0.1 && !s.tracks.is_empty());
     let get = |p: &MpvPlayer, name: &str| p.property(name).unwrap_or_default();
     assert_eq!(get(&p, "audio-device"), "auto", "one that isn't there is left alone");
     assert_eq!(get(&p, "audio-spdif"), "ac3,eac3,dts,dts-hd,truehd");
     assert_eq!((get(&p, "audio-exclusive"), get(&p, "audio-channels")), ("yes".into(), "5.1".into()));
     assert_eq!(get(&p, "audio-delay").trim_end_matches('0'), "-0.25");
+    let number = |name: &str| get(&p, name).parse::<f64>().unwrap();
+    assert_eq!((number("sub-scale"), number("sub-pos"), number("sub-delay")), (1.3, 84.0, 1.5));
+    assert_eq!((get(&p, "sub-font"), get(&p, "sub-color")), ("Georgia".into(), "#FFFFE44D".into()));
+    // Before 0.39, a background colour alone made the box.
+    let style = p.property("sub-border-style");
+    assert!(style.as_deref().is_none_or(|s| s == "background-box"), "{style:?}");
+    assert_eq!(get(&p, "sub-back-color"), "#C0000000");
     p.prefer(&Preferences { even_volume: true, ..prefer });
     let at = p.status().time;
     wait(&p, "evened out sound", |s| s.time > at + 0.3);

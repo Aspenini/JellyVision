@@ -19,6 +19,13 @@ pub fn clock(seconds: f64) -> String {
     }
 }
 
+/// `+0.25 s`, `−1.50 s`, or `0 s`.
+pub fn offset(seconds: f64) -> String {
+    // Rounded first, so that what adding up steps leaves over doesn't show as "−0.00 s".
+    let shown = (seconds * 100.0).round() / 100.0;
+    if shown == 0.0 { "0 s".into() } else { format!("{shown:+.2} s").replace('-', "−") }
+}
+
 /// `S2 E5`, for episodes that know where they belong.
 pub fn episode_number(item: &Item) -> Option<String> {
     Some(match (item.parent_index_number, item.index_number?) {
@@ -94,6 +101,14 @@ mod tests {
     fn times_read_naturally() {
         assert_eq!([runtime(6720.0), runtime(3600.0), runtime(20.0)], ["1 h 52 min", "1 h", "1 min"]);
         assert_eq!([clock(3753.0), clock(153.9), clock(-1.0)], ["1:02:33", "2:33", "0:00"]);
+    }
+
+    #[test]
+    fn offsets_say_which_way() {
+        assert_eq!(
+            [offset(0.25), offset(-1.5), offset(0.1 + 0.2 - 0.3), offset(-0.0)],
+            ["+0.25 s", "−1.50 s", "0 s", "0 s"]
+        );
     }
 
     #[test]

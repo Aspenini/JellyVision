@@ -58,6 +58,8 @@ pub(crate) struct Watching {
     pub converting: bool,
     /// Another version of the video is on its way, and takes over from this one where it is then.
     pub switching: bool,
+    /// Seconds the subtitles come after the sound. Only for this video: its file is what is off.
+    pub subtitle_delay: f64,
 }
 
 impl Watching {
@@ -77,6 +79,7 @@ impl Watching {
             skipped_intro: false,
             converting: false,
             switching: false,
+            subtitle_delay: 0.0,
         }
     }
 
@@ -237,6 +240,7 @@ impl Ui {
             audio_languages: languages(&self.config.audio_language),
             subtitle_languages: languages(&self.config.subtitle_language),
             show_subtitles: self.config.show_subtitles,
+            subtitle_delay: w.subtitle_delay,
         });
         let (paused, speed) = (w.status.paused, w.status.speed);
         let old = w.playback.replace(playback);
@@ -430,6 +434,13 @@ impl Ui {
         self.configure(|c| c.audio_delay = to.clamp(-5.0, 5.0));
     }
 
+    pub(crate) fn delay_subtitles(&mut self, by: f64) {
+        let Some(w) = &mut self.watching else { return };
+        w.subtitle_delay = ((w.subtitle_delay + by) * 100.0).round() / 100.0;
+        let to = w.subtitle_delay;
+        self.video.with(|p| p.set_subtitle_delay(to));
+    }
+
     pub(crate) fn toggle_mute(&mut self, tx: &mut Tx) {
         let muted = self.watching.as_ref().is_some_and(|w| w.status.muted);
         self.video.with(|p| p.set_muted(!muted));
@@ -475,6 +486,11 @@ impl Ui {
                 "f" => tx.toggle_full_screen(),
                 "a" => self.cycle(TrackKind::Audio, tx),
                 "s" | "c" => self.cycle(TrackKind::Subtitle, tx),
+                key @ ("g" | "h") => {
+                    self.delay_subtitles(if key == "g" { -0.1 } else { 0.1 });
+                    let now = self.watching.as_ref().map_or(0.0, |w| w.subtitle_delay);
+                    self.say(format!("Subtitles {}", crate::format::offset(now)));
+                }
                 "+" | "=" => self.set_volume(volume + 5.0, tx),
                 "-" => self.set_volume(volume - 5.0, tx),
                 "n" => self.play_next(tx),
