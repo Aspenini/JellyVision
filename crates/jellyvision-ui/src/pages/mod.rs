@@ -3,6 +3,7 @@ mod detail;
 pub(crate) use detail::gathers;
 mod home;
 mod library;
+pub(crate) mod live;
 mod music;
 mod player;
 mod search;
@@ -45,6 +46,7 @@ pub(crate) fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 Page::Library(id) => library::view(s, room, id),
                 Page::Detail(id) => detail::view(s, room, id),
                 Page::Search => search::view(s, room),
+                Page::Live => live::view(s, room),
                 Page::Settings => settings::view(s, room),
             };
             let enter = Transition::opacity().combined(Transition::offset(0.0, 10.0));
@@ -54,6 +56,7 @@ pub(crate) fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 .child(rail(s, room))
                 .children(bar)
                 .children(s.adding.as_ref().map(|a| add_to::view(s, room, a)))
+                .children(live::open_dialog(s, room))
         }
     };
     match &s.notice {
@@ -89,7 +92,8 @@ fn rail(s: &Ui, room: Room) -> El {
             Some("boxsets") | None => &FOLDER,
             Some("playlists") => &PLAYLIST,
             Some("music") => &MUSIC,
-            // Books, photos and live television aren't for this app.
+            Some("livetv") => return Some((Page::Live, &LIVE, l.name.clone())),
+            // Books and photos aren't for this app.
             _ => return None,
         };
         Some((Page::Library(l.id.clone()), glyph, l.name.clone()))

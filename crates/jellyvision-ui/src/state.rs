@@ -1,6 +1,7 @@
 use crate::art::{self, Art};
 use crate::desk::Cover;
 use crate::pages::add_to::Adding;
+use crate::pages::live::LiveTv;
 use crate::queue::Queue;
 use crate::theme::{Theme, theme};
 use crate::video::Video;
@@ -26,6 +27,7 @@ pub enum Page {
     Library(String),
     Detail(String),
     Search,
+    Live,
     Settings,
 }
 
@@ -36,6 +38,7 @@ impl Page {
             Self::Library(id) => format!("page-library-{id}"),
             Self::Detail(id) => format!("page-detail-{id}"),
             Self::Search => "page-search".into(),
+            Self::Live => "page-live".into(),
             Self::Settings => "page-settings".into(),
         }
     }
@@ -108,6 +111,7 @@ pub struct Ui {
     pub(crate) detail: Option<Detail>,
     pub(crate) detail_failed: Option<String>,
     pub(crate) season: Option<String>,
+    pub(crate) live: LiveTv,
     pub(crate) query: TextEdit,
     pub(crate) results: Option<Results>,
     pub(crate) watching: Option<Watching>,
@@ -167,6 +171,7 @@ impl Ui {
             detail: None,
             detail_failed: None,
             season: None,
+            live: LiveTv::default(),
             query: TextEdit::default(),
             results: None,
             watching: None,
@@ -201,6 +206,7 @@ impl Ui {
         changed |= self.follow_spotlight(tx);
         changed |= self.follow_playback(tx);
         self.fit_screen();
+        changed |= self.follow_live(tx);
         changed |= self.follow_system_controls(tx);
         if !self.player_in_front()
             && *self.page() == Page::Settings
@@ -264,6 +270,7 @@ impl Ui {
                 self.spotlight = Spotlight::default();
                 self.shelf = None;
                 self.views.clear();
+                self.live = LiveTv::default();
                 self.detail = None;
                 self.results = None;
                 self.scrolls.borrow_mut().clear();
@@ -345,6 +352,11 @@ impl Ui {
                 let seconds = jellyvision_core::api::ticks_to_seconds;
                 w.lyrics = lines.into_iter().map(|l| (l.start.map(seconds), l.text)).collect();
             }
+            event @ (Event::Guide(_)
+            | Event::Recordings(_)
+            | Event::Schedule { .. }
+            | Event::Recorded(_)
+            | Event::LiveFailed(_)) => self.on_live(event),
             Event::Playlists(all) => self.playlists_known(all),
             Event::AddedTo(name) => self.say(format!("Added to {name}")),
             Event::PlaylistItems { id, items } => match &mut self.detail {
@@ -479,6 +491,7 @@ impl Ui {
                 self.detail_failed = None;
                 Command::Detail(id)
             }
+            Page::Live => return self.load_live(),
             Page::Settings => return self.video.start(),
             Page::Search => return,
         };

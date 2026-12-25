@@ -19,6 +19,32 @@ pub fn clock(seconds: f64) -> String {
     }
 }
 
+/// Seconds since 1970.
+pub fn now() -> i64 {
+    jiff::Timestamp::now().as_second()
+}
+
+/// As clocks here show it.
+fn local(seconds: i64, how: &str) -> String {
+    let time = jiff::Timestamp::from_second(seconds).unwrap_or_default();
+    time.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime(how).to_string()
+}
+
+/// `18:30`
+pub fn time(seconds: i64) -> String {
+    local(seconds, "%H:%M")
+}
+
+/// `Friday`
+pub fn weekday(seconds: i64) -> String {
+    local(seconds, "%A")
+}
+
+/// `Friday, 2 January`
+pub fn date(seconds: i64) -> String {
+    local(seconds, "%A, %-d %B")
+}
+
 /// `+0.25 s`, `−1.50 s`, or `0 s`.
 pub fn offset(seconds: f64) -> String {
     // Rounded first, so that what adding up steps leaves over doesn't show as "−0.00 s".

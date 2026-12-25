@@ -157,7 +157,7 @@ impl Ui {
 
     /// Back to the start of this one first, unless that was just now.
     pub(crate) fn play_previous(&mut self, tx: &mut Tx) {
-        let early = self.watching.as_ref().is_some_and(|w| w.status.time < 5.0);
+        let early = self.watching.as_ref().is_some_and(|w| w.live || w.status.time < 5.0);
         match self.queue.as_ref().and_then(Queue::before).filter(|_| early) {
             Some(n) => self.jump_to(n, true, tx),
             None => self.seek(0.0, true),

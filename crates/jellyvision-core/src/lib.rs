@@ -13,8 +13,8 @@ mod relay;
 
 pub use config::{Account, Config, Dirs, Quality, SecretStore, ThemeName};
 pub use engine::{
-    AddTo, Command, Detail, Engine, Event, Gather, HomeRow, HomeRowKind, Network, Offer, Password, Playback,
-    PlaylistEdit, SignInError, Subtitle, Tick, TickKind, Want,
+    AddTo, Channel, Command, Detail, Engine, Event, Gather, Guide, HomeRow, HomeRowKind, Network, Offer, Password,
+    Playback, PlaylistEdit, Record, Show, SignInError, Subtitle, Tick, TickKind, Want,
 };
 pub use jellyvision_api::{self as api, ImageKind, ImageRef, Item, ItemKind};
 pub use jellyvision_cache::{Card, Facets, Filter, Music, Part, Sort, View};

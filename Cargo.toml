@@ -10,6 +10,8 @@ edition = "2024"
 # Rune is pre-release: every bump is a deliberate change of this one revision (dev, 2026-12-23).
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
 
+jiff = "1.1.1"
+
 jellyvision-api = { path = "crates/jellyvision-api" }
 jellyvision-cache = { path = "crates/jellyvision-cache" }
 jellyvision-core = { path = "crates/jellyvision-core" }

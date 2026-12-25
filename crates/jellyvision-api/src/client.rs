@@ -1,10 +1,10 @@
 use crate::{
     ApiError, AuthResult, ImageRef, Item, ItemPage, MediaSegment, MediaSource, PlaybackInfo, PlaybackReport,
-    PublicInfo, QuickConnect, SegmentPage, UserData,
+    PublicInfo, QuickConnect, SegmentPage, Timer, UserData,
 };
 use bytes::Bytes;
 use reqwest::{Method, RequestBuilder, Url};
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
@@ -491,6 +491,10 @@ impl Client {
             body["AudioStreamIndex"] = json!(s.audio);
             // Without a number the server would pick one itself, and may draw it into the picture.
             body["SubtitleStreamIndex"] = json!(s.subtitle.unwrap_or(-1));
+            if let Some(live) = s.live {
+                // Else the server would tune in once more.
+                body["LiveStreamId"] = json!(live);
+            }
         }
         let request = self.request(Method::POST, &format!("Items/{id}/PlaybackInfo"))?.json(&body);
         Ok(request.send().await?.error_for_status()?.json().await?)
@@ -504,6 +508,59 @@ impl Client {
         Ok(())
     }
 
+    // ---- Live television ----
+
+    /// Favourites first, then by number.
+    pub async fn channels(&self, limit: usize) -> Result<Vec<Item>, ApiError> {
+        let limit = limit.to_string();
+        let query = [("userId", self.user()?), ("enableFavoriteSorting", "true"), ("limit", &limit)];
+        Ok(self.get::<ItemPage>("LiveTv/Channels", &query).await?.items)
+    }
+
+    /// What is on, on any channel, at some time between the two, which are as [`stamp`] writes them.
+    pub async fn programmes(&self, from: &str, to: &str) -> Result<Vec<Item>, ApiError> {
+        let query = [
+            ("userId", self.user()?),
+            ("minEndDate", from),
+            ("maxStartDate", to),
+            ("sortBy", "StartDate"),
+            ("fields", "Overview"),
+            ("enableImages", "false"),
+            ("enableUserData", "false"),
+            ("enableTotalRecordCount", "false"),
+        ];
+        Ok(self.get::<ItemPage>("LiveTv/Programs", &query).await?.items)
+    }
+
+    pub async fn recordings(&self, limit: usize) -> Result<Vec<Item>, ApiError> {
+        let limit = limit.to_string();
+        let query = [("userId", self.user()?), ("fields", LIST_FIELDS), ("limit", &limit)];
+        Ok(self.get::<ItemPage>("LiveTv/Recordings", &query).await?.items)
+    }
+
+    /// Single broadcasts to be recorded, or whole series.
+    pub async fn timers(&self, series: bool) -> Result<Vec<Timer>, ApiError> {
+        Ok(self.get::<TimerPage>(timers_at(series), &[]).await?.items)
+    }
+
+    /// Has the server record a programme, or every one of its series, the way it is set up to.
+    pub async fn record(&self, programme: &str, series: bool) -> Result<(), ApiError> {
+        let plan: serde_json::Value = self.get("LiveTv/Timers/Defaults", &[("programId", programme)]).await?;
+        self.request(Method::POST, timers_at(series))?.json(&plan).send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn cancel_timer(&self, id: &str, series: bool) -> Result<(), ApiError> {
+        self.send(Method::DELETE, &format!("{}/{id}", timers_at(series))).await
+    }
+
+    /// Lets go of a channel, for others to use the tuner.
+    pub async fn close_live(&self, id: &str) -> Result<(), ApiError> {
+        let request = self.request(Method::POST, "LiveStreams/Close")?.query(&[("liveStreamId", id)]);
+        request.send().await?.error_for_status()?;
+        Ok(())
+    }
+
     /// The original file, byte for byte. Authorised by header.
     pub fn direct_url(&self, item: &Item, source: &MediaSource, session: Option<&str>) -> Result<Url, ApiError> {
         let kind = if item.kind == crate::ItemKind::Audio { "Audio" } else { "Videos" };
@@ -512,6 +569,9 @@ impl Client {
         q.append_pair("static", "true").append_pair("mediaSourceId", &source.id);
         if let Some(session) = session {
             q.append_pair("playSessionId", session);
+        }
+        if let Some(live) = &source.live_stream_id {
+            q.append_pair("liveStreamId", live);
         }
         drop(q);
         Ok(url)
@@ -571,15 +631,27 @@ impl Client {
     }
 }
 
-/// A media file on its way.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct TimerPage {
+    items: Vec<Timer>,
+}
+
+fn timers_at(series: bool) -> &'static str {
+    if series { "LiveTv/SeriesTimers" } else { "LiveTv/Timers" }
+}
+
 /// What goes into a converted video, by the numbers the streams have in the file.
 #[derive(Clone, Copy, Debug)]
 pub struct Streams<'a> {
     pub source: &'a str,
     pub audio: Option<i32>,
     pub subtitle: Option<i32>,
+    /// Of a channel that is tuned in to already.
+    pub live: Option<&'a str>,
 }
 
+/// A media file on its way.
 pub struct Download {
     pub status: u16,
     /// The ones that matter to a player.

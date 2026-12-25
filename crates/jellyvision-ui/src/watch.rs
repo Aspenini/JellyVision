@@ -49,6 +49,8 @@ pub(crate) struct Watching {
     pub id: String,
     /// Plays below the pages instead of over them.
     pub music: bool,
+    /// A channel: nothing to seek in, and no end.
+    pub live: bool,
     /// As the page had it that playback started on.
     item: Item,
     pub lyrics: Words,
@@ -83,6 +85,7 @@ impl Watching {
             id: item.id.clone(),
             title: crate::format::title(item).to_owned(),
             music: item.kind == ItemKind::Audio,
+            live: item.kind == ItemKind::TvChannel,
             item: item.clone(),
             lyrics: Vec::new(),
             playback: None,
@@ -154,6 +157,9 @@ impl Watching {
     }
 
     pub fn duration(&self) -> f64 {
+        if self.live {
+            return 0.0;
+        }
         let known = self.playback.as_ref().and_then(|p| p.item.runtime_seconds()).unwrap_or(0.0);
         if self.status.duration > 0.0 { self.status.duration } else { known }
     }
@@ -179,7 +185,7 @@ impl Watching {
 
     pub fn is_nearly_over(&self) -> bool {
         let left = self.duration() - self.status.time;
-        self.status.phase == Phase::Ended
+        !self.live && self.status.phase == Phase::Ended
             || self.segment("Outro").is_some()
             || self.duration() > NEAR_END * 4.0 && left < NEAR_END
     }
@@ -272,7 +278,10 @@ impl Ui {
 
     pub(crate) fn on_playable(&mut self, playback: Arc<Playback>) -> bool {
         // Closed again, or something else was started, while the server was thinking.
-        let Some(w) = self.watching.as_mut().filter(|w| w.id == playback.item.id) else { return false };
+        let Some(w) = self.watching.as_mut().filter(|w| w.id == playback.item.id) else {
+            self.engine.send(Command::Replaced(playback));
+            return false;
+        };
         let switched = std::mem::take(&mut w.switching);
         // A retry carries on from where the first attempt broke off, and so does another version.
         let start = if switched || w.converting && w.status.time > 0.0 { w.status.time } else { playback.start };
@@ -401,6 +410,12 @@ impl Ui {
                     self.report(kind);
                 }
             }
+            Phase::Ended if w.live => {
+                if w.error.is_none() {
+                    w.error = Some("The channel has stopped.".into());
+                    changed = true;
+                }
+            }
             Phase::Ended if w.reported.is_some() => {
                 let queued = self.queue.as_ref();
                 if let Some(q) = queued.filter(|q| q.repeat == Repeat::One) {
@@ -425,7 +440,9 @@ impl Ui {
                     w.converting = true;
                     w.switching = false;
                     w.status.phase = Phase::Loading;
-                    w.playback = None;
+                    if let Some(old) = w.playback.take() {
+                        self.engine.send(Command::Replaced(old));
+                    }
                     let id = w.id.clone();
                     self.ask_to_play(id, false, true, streams);
                 }
@@ -445,6 +462,9 @@ impl Ui {
     pub(crate) fn report_stop(&mut self) {
         if self.watching.as_mut().and_then(|w| w.reported.take()).is_some() {
             self.report(TickKind::Stop);
+        } else if let Some(unseen) = self.watching.as_mut().filter(|w| w.live).and_then(|w| w.playback.take()) {
+            // Never got as far as a report, but the server has tuned in.
+            self.engine.send(Command::Replaced(unseen));
         }
     }
 
@@ -453,7 +473,9 @@ impl Ui {
             return;
         }
         self.report_stop();
-        let music = self.watching.take().is_some_and(|w| w.music);
+        let old = self.watching.take();
+        let music = old.as_ref().is_some_and(|w| w.music);
+        let back = old.filter(|w| w.live).map_or_else(|| "play".to_owned(), |w| format!("channel-{}", w.id));
         self.queue = None;
         self.listening = false;
         self.video.stop();
@@ -468,7 +490,7 @@ impl Ui {
         self.configure(|_| {});
         // Continue Watching and the page behind may have changed.
         self.load_page();
-        tx.focus_when_shown("play", false);
+        tx.focus_when_shown(back, false);
     }
 
     /// The pointer went along the scrub bar, or left it.
@@ -518,7 +540,7 @@ impl Ui {
     }
 
     pub(crate) fn skip(&mut self, seconds: f64, tx: &mut Tx) {
-        let Some(w) = &self.watching else { return };
+        let Some(w) = self.watching.as_ref().filter(|w| !w.live) else { return self.show_controls(tx) };
         let to = (w.status.time + seconds).clamp(0.0, (w.duration() - 1.0).max(0.0));
         self.video.with(|p| p.seek(to, true));
         self.show_controls(tx);
@@ -541,6 +563,9 @@ impl Ui {
     }
 
     pub(crate) fn seek(&mut self, to: f64, exact: bool) {
+        if self.watching.as_ref().is_some_and(|w| w.live) {
+            return;
+        }
         self.video.with(|p| p.seek(to, exact));
     }
 
@@ -640,6 +665,8 @@ impl Ui {
             Key::Media(MediaKey::Rewind) => self.skip(-10.0, tx),
             Key::Media(MediaKey::Stop) => self.stop_watching(tx),
             Key::Function(11) => tx.toggle_full_screen(),
+            Key::PageUp if self.watching.as_ref().is_some_and(|w| w.live) => self.play_previous(tx),
+            Key::PageDown if self.watching.as_ref().is_some_and(|w| w.live) => self.play_next(tx),
             Key::PageUp | Key::PageDown => return self.skip_chapter(event.key == Key::PageDown, tx),
             // With a button focused, arrows move between buttons; these are what's left over.
             Key::Left if tx.focused().is_none() => self.skip(-10.0, tx),

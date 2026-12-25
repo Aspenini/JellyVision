@@ -44,6 +44,9 @@ pub enum ItemKind {
     Folder,
     CollectionFolder,
     UserView,
+    TvChannel,
+    /// Something on television, between two times.
+    Program,
     #[default]
     #[serde(other)]
     Other,
@@ -57,7 +60,16 @@ impl ItemKind {
 
     /// Whether pressing Play on the item itself starts something.
     pub fn is_playable(self) -> bool {
-        matches!(self, Self::Movie | Self::Episode | Self::Video | Self::Trailer | Self::MusicVideo | Self::Audio)
+        matches!(
+            self,
+            Self::Movie
+                | Self::Episode
+                | Self::Video
+                | Self::Trailer
+                | Self::MusicVideo
+                | Self::Audio
+                | Self::TvChannel
+        )
     }
 
     pub fn as_str(self) -> &'static str {
@@ -78,6 +90,8 @@ impl ItemKind {
             Self::Folder => "Folder",
             Self::CollectionFolder => "CollectionFolder",
             Self::UserView => "UserView",
+            Self::TvChannel => "TvChannel",
+            Self::Program => "Program",
             Self::Other => "Other",
         }
     }
@@ -177,6 +191,8 @@ pub struct MediaSource {
     #[serde(deserialize_with = "or_default")]
     pub supports_transcoding: bool,
     pub transcoding_url: Option<String>,
+    /// Of a channel the server has tuned in to. It stays so until told that nobody watches.
+    pub live_stream_id: Option<String>,
     #[serde(deserialize_with = "or_default")]
     pub media_streams: Vec<MediaStream>,
     pub default_audio_stream_index: Option<i32>,
@@ -244,6 +260,17 @@ pub struct Item {
     #[serde(deserialize_with = "or_default")]
     pub artists: Vec<String>,
     pub has_lyrics: Option<bool>,
+    /// As people know it: "5", or "5.1".
+    pub channel_number: Option<String>,
+    pub channel_id: Option<String>,
+    pub channel_name: Option<String>,
+    /// When it is on; it ends at `end_date`.
+    pub start_date: Option<String>,
+    pub episode_title: Option<String>,
+    pub is_series: Option<bool>,
+    /// Set while it is going to be recorded.
+    pub timer_id: Option<String>,
+    pub series_timer_id: Option<String>,
     /// What it adds to another title: "Trailer", "BehindTheScenes", "DeletedScene" and such.
     pub extra_type: Option<String>,
     /// On other people's sites.
@@ -286,6 +313,23 @@ pub struct LyricLine {
 pub struct Link {
     pub url: Option<String>,
     pub name: Option<String>,
+}
+
+/// Something to be recorded: one broadcast, or every one of a series.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Timer {
+    #[serde(deserialize_with = "or_default")]
+    pub id: String,
+    #[serde(deserialize_with = "or_default")]
+    pub name: String,
+    pub channel_name: Option<String>,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    /// "New", "InProgress", "Completed" and such.
+    pub status: Option<String>,
+    pub series_timer_id: Option<String>,
+    pub record_any_channel: Option<bool>,
 }
 
 /// Small pictures taken at even steps, many to a sheet.
@@ -448,6 +492,8 @@ pub struct PlaybackReport {
     pub play_method: PlayMethod,
     pub audio_stream_index: Option<i32>,
     pub subtitle_stream_index: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_stream_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

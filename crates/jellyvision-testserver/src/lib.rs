@@ -21,6 +21,7 @@ const SHOWS: &str = "library-shows";
 const MUSIC: &str = "library-music";
 const PLAYLISTS: &str = "library-playlists";
 const COLLECTIONS: &str = "library-collections";
+const LIVE: &str = "library-live";
 const TICKS: i64 = 10_000_000;
 
 pub struct Server {
@@ -42,6 +43,8 @@ struct State {
     /// What is in each playlist: the entry's own id, then the item's.
     playlists: Mutex<HashMap<String, Vec<(String, String)>>>,
     entries: AtomicUsize,
+    /// What is to be recorded: a programme's id, or for a series one of its programmes'.
+    timers: Mutex<Vec<(bool, Value)>>,
 }
 
 #[derive(Default)]
@@ -75,6 +78,7 @@ impl Server {
             marks: Mutex::new(marks),
             playlists: Mutex::default(),
             entries: AtomicUsize::new(0),
+            timers: Mutex::default(),
         });
         let first = ["movie00005", "series001s1e2", "movie00011", "movie00005"];
         state.new_playlist("Rainy Sundays", &first.map(str::to_owned));
@@ -298,6 +302,7 @@ impl State {
                 json!({ "Id": MUSIC, "Name": "Music", "Type": "CollectionFolder", "CollectionType": "music" }),
                 json!({ "Id": PLAYLISTS, "Name": "Playlists", "Type": "CollectionFolder", "CollectionType": "playlists" }),
                 json!({ "Id": COLLECTIONS, "Name": "Preserved Collections", "Type": "CollectionFolder", "CollectionType": "boxsets" }),
+                json!({ "Id": LIVE, "Name": "Live TV", "Type": "UserView", "CollectionType": "livetv" }),
             ]),
             ("GET", ["Items"]) => self.query(r),
             ("GET", ["Artists"]) => page(self.pick(|i| i["Type"] == "MusicArtist" && named(i, r))),
@@ -350,10 +355,46 @@ impl State {
                 for s in source["MediaStreams"].as_array_mut()?.iter_mut().filter(|s| s["IsExternal"] == true) {
                     s["DeliveryUrl"] = json!(format!("/Videos/{id}/{id}/Subtitles/{}/0/Stream.subrip", s["Index"]));
                 }
+                if text(&source["Name"]) == "Aerial" {
+                    source["LiveStreamId"] = json!(format!("live-{session}"));
+                }
                 if !direct {
                     convert(&mut source, id, &session, &r.body);
                 }
                 json!({ "MediaSources": [source], "PlaySessionId": session })
+            }
+            ("GET", ["LiveTv", "Channels"]) => page(self.pick(|i| i["Type"] == "TvChannel")),
+            ("GET", ["LiveTv", "Programs"]) => {
+                let at = |name: &str| r.query.get(name).and_then(|t| t.parse::<jiff::Timestamp>().ok());
+                page(self.on_air(at("minEndDate")?.as_second(), at("maxStartDate")?.as_second()))
+            }
+            ("GET", ["LiveTv", "Recordings"]) => page(self.pick(|i| i["IsRecording"] == true)),
+            ("GET", ["LiveTv", "Timers", "Defaults"]) => {
+                let (_, now) = r.query.get("programId")?.split_once('x')?;
+                let (length, n) = now.split_once('x')?;
+                let start = length.parse::<i64>().ok()? * n.parse::<i64>().ok()?;
+                let show = self.on_air(start, start + 1).into_iter().find(|p| p["Id"] == r.query["programId"])?;
+                json!({ "ProgramId": show["Id"], "Name": show["Name"], "ChannelId": show["ChannelId"], "PrePaddingSeconds": 60,
+                    "ChannelName": show["ChannelName"], "StartDate": show["StartDate"], "EndDate": show["EndDate"] })
+            }
+            ("GET", ["LiveTv", kind @ ("Timers" | "SeriesTimers")]) => {
+                let all = self.timers.lock().unwrap();
+                page(all.iter().filter(|t| t.0 == (*kind == "SeriesTimers")).map(|t| t.1.clone()).collect())
+            }
+            ("POST", ["LiveTv", kind @ ("Timers" | "SeriesTimers")]) => {
+                let mut timer = r.body.clone();
+                timer["Id"] = json!(format!("timer{}", self.entries.fetch_add(1, Ordering::SeqCst)));
+                timer["Status"] = json!("New");
+                self.timers.lock().unwrap().push((*kind == "SeriesTimers", timer));
+                Value::Null
+            }
+            ("DELETE", ["LiveTv", "Timers" | "SeriesTimers", id]) => {
+                self.timers.lock().unwrap().retain(|t| t.1["Id"] != *id);
+                Value::Null
+            }
+            ("POST", ["LiveStreams", "Close"]) => {
+                self.bodies.lock().unwrap().push((r.path.clone(), json!(r.query.get("liveStreamId"))));
+                Value::Null
             }
             ("GET", ["UserItems", "Resume"]) => page(self.pick(|i| i["UserData"]["PlaybackPositionTicks"] != 0)),
             ("GET", ["Shows", "NextUp"]) => page(
@@ -417,6 +458,46 @@ impl State {
             ("POST", ["Sessions", ..]) => Value::Null,
             _ => return None,
         })
+    }
+
+    /// Every channel has programmes of one length, from ever to ever.
+    fn on_air(&self, from: i64, to: i64) -> Vec<Value> {
+        const SHOWS: [&str; 9] = [
+            "Morning Tide",
+            "News at the Hour",
+            "The Harbour Desk",
+            "Bread and Salt",
+            "Night Ferry",
+            "Weather Room",
+            "Letters Home",
+            "Championship Rowing",
+            "The Long Winter",
+        ];
+        let timers = self.timers.lock().unwrap().clone();
+        let mut out = Vec::new();
+        for (c, channel) in self.pick(|i| i["Type"] == "TvChannel").iter().enumerate() {
+            // The last one is on the air, but nobody knows with what.
+            let Some(length) = [1800, 3600, 5400, 2700].get(c % 4).filter(|_| c != 11) else { continue };
+            for n in from.div_euclid(*length)..=(to - 1).div_euclid(*length) {
+                let id = format!("show{c}x{length}x{n}");
+                let name = SHOWS[(c * 4 + n.rem_euclid(9) as usize) % 9];
+                let stamp = |t: i64| jiff::Timestamp::from_second(t).map(|t| t.to_string()).unwrap_or_default();
+                let timer = |series: bool| {
+                    let same = |t: &&(bool, Value)| {
+                        t.0 == series && if series { t.1["Name"] == name } else { t.1["ProgramId"] == *id }
+                    };
+                    timers.iter().find(same).map(|t| t.1["Id"].clone())
+                };
+                out.push(json!({
+                    "Id": id, "Name": name, "Type": "Program", "ChannelId": channel["Id"], "ChannelName": channel["Name"],
+                    "StartDate": stamp(n * length), "EndDate": stamp((n + 1) * length), "IsSeries": name != "Championship Rowing",
+                    "EpisodeTitle": if n % 2 == 0 { json!(format!("Part {}", n % 40 + 1)) } else { Value::Null },
+                    "Overview": "What the town talks about, told by those who were there.",
+                    "TimerId": timer(false), "SeriesTimerId": timer(true),
+                }));
+            }
+        }
+        out
     }
 
     fn pick(&self, matches: impl Fn(&Value) -> bool) -> Vec<Value> {
@@ -711,6 +792,40 @@ fn catalogue(movies: usize) -> Vec<Value> {
         let mut item = common(&format!("collection{n}"), name, n + 11);
         item["People"] = json!([]);
         all.push(with(item, json!({ "Type": "BoxSet", "ChildCount": contains.len(), "Contains": contains })));
+    }
+    for (c, name) in [
+        "Harbour One",
+        "Harbour Two",
+        "Coast News",
+        "Lighthouse",
+        "Kids' Bay",
+        "Sport Nord",
+        "Film Four Winds",
+        "Archive",
+        "Local 9",
+        "Music Box",
+        "Culture",
+        "Test Card",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = format!("channel{c:02}");
+        let mut source = sources(&id)[0].clone();
+        source["Name"] = json!("Aerial");
+        source["Bitrate"] = json!(8_000_000);
+        all.push(json!({
+            "Id": id, "Name": name, "Type": "TvChannel", "ChannelNumber": (c + 1).to_string(), "ImageTags": { "Primary": "t1" },
+            "MediaSources": [source],
+        }));
+    }
+    for (n, name) in ["The Long Winter", "Night Ferry", "Championship Rowing"].iter().enumerate() {
+        let id = format!("recording{n}");
+        let extra = json!({
+            "Type": "Video", "IsRecording": true, "MediaSources": sources(&id), "RunTimeTicks": (28 + n as i64 * 31) * 60 * TICKS,
+            "OwnerId": "live", "People": [],
+        });
+        all.push(with(common(&id, name, n + 21), extra));
     }
     for p in &people {
         all.push(json!({

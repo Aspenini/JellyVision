@@ -66,11 +66,12 @@ impl Ui {
             });
         }
         let music = item.kind == ItemKind::Audio;
+        let on = self.on_now(&item.id).filter(|_| w.live).map(|s| s.item.name.clone());
         Some(Now {
             title: item.name.clone(),
             music,
             album: item.album.clone().unwrap_or_default(),
-            subtitle: subtitle(item),
+            subtitle: on.unwrap_or_else(|| subtitle(item)),
             picture: self.cover.as_ref().and_then(|c| c.file.clone()),
             paused: w.status.paused || w.status.phase != Phase::Playing,
             time: w.status.time,

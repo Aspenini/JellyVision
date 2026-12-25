@@ -1,3 +1,4 @@
+use super::live;
 use crate::art;
 use crate::format;
 use crate::icons::*;
@@ -58,7 +59,7 @@ pub(super) fn view(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
         );
     }
     if w.controls || w.error.is_some() {
-        out = out.child(top(w, room)).child(bottom(s, w, room, full));
+        out = out.child(top(s, w, room)).child(bottom(s, w, room, full));
     }
     let lift = if w.controls { 150.0 } else { 40.0 };
     let offer = if let Some(next) = s.up_next() {
@@ -106,9 +107,10 @@ pub(super) fn control(key: &str, glyph: &'static Icon, label: &str, size: f32) -
         .child(icon(glyph, size * 0.5).color(white(1.0)))
 }
 
-fn top(w: &Watching, room: Room) -> El {
+fn top(s: &Ui, w: &Watching, room: Room) -> El {
     let under = w.playback.as_ref().map(|p| &p.item).filter(|i| i.series_name.is_some());
     let under = under.map(|i| format!("{}  {}", format::episode_number(i).unwrap_or_default(), i.name));
+    let under = under.or_else(|| live::title_now(s, &w.id).filter(|_| w.live));
     row()
         .key("player-top")
         .pin(Some(0.0), Some(0.0), None, None)
@@ -140,6 +142,9 @@ fn bottom(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
     // In a narrow window the time moves up, and skipping is left to the bar.
     let compact = room.w < 760.0;
     let clock = || {
+        if w.live {
+            return text("Live").font(font::TIME).color(white(0.9));
+        }
         let times = format!("{}  /  {}", format::clock(time), format::clock(duration));
         text(times).font(font::TIME).color(white(0.9))
     };
@@ -153,7 +158,7 @@ fn bottom(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
                 .on_press(|s: &mut Ui, tx: &mut Tx| s.play_previous(tx)),
         );
     }
-    if !compact {
+    if !compact && !w.live {
         left = left.child(jump("player-back-10", "−10", "Back 10 seconds", -10.0)).child(jump(
             "player-on-10",
             "+10",
@@ -163,7 +168,11 @@ fn bottom(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
     }
     let left = left
         .children(s.next_item().map(|next| {
-            let label = if next.kind == ItemKind::Episode && s.queue.is_none() { "Next episode" } else { "Next" };
+            let label = match next.kind {
+                ItemKind::Episode if s.queue.is_none() => "Next episode",
+                ItemKind::TvChannel => "Next channel",
+                _ => "Next",
+            };
             control("player-next", &NEXT, label, 46.0).on_press(|s: &mut Ui, tx: &mut Tx| s.play_next(tx))
         }))
         .children((!compact).then(|| clock().ml(10.0)));
@@ -181,9 +190,13 @@ fn bottom(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
         right = right.child(menu_button("player-chapters", &CHAPTERS, "Chapters", Menu::Chapters));
     }
     if s.queue.is_some() {
-        right = right.child(menu_button("player-queue", &QUEUE, "Queue", Menu::Queue));
+        let label = if w.live { "Channels" } else { "Queue" };
+        right = right.child(menu_button("player-queue", &QUEUE, label, Menu::Queue));
     }
-    right = right.child(menu_button("player-speed", &SPEED, "Speed", Menu::Speed)).child(
+    if !w.live {
+        right = right.child(menu_button("player-speed", &SPEED, "Speed", Menu::Speed));
+    }
+    right = right.child(
         control(
             "player-full",
             if full { &WINDOWED } else { &FULL },
@@ -203,7 +216,7 @@ fn bottom(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
         .linear_gradient(PI, [(0.0, Color::srgb(0).alpha(0.0)), (1.0, Color::srgb(0).alpha(0.82))])
         .transition(Transition::opacity())
         .children(compact.then(clock))
-        .child(scrub(s, w, inner, compact))
+        .children(if w.live { live::now_playing(s, &w.id, inner) } else { Some(scrub(s, w, inner, compact)) })
         .child(row().w_full().justify_between().items_center().child(left).child(right))
         .children(w.menu.map(|m| menu(s, w, m, room)))
 }
@@ -480,6 +493,16 @@ pub(super) fn queue_lines(q: &Queue) -> Vec<El> {
     around.collect()
 }
 
+fn channel_lines(s: &Ui, q: &Queue) -> Vec<El> {
+    let around = q.items.iter().enumerate().skip(q.at.saturating_sub(20)).take(120);
+    let lines = around.map(|(n, item)| {
+        let on = live::title_now(s, &item.id).map(|t| format!("  ·  {t}")).unwrap_or_default();
+        line(format!("queue-{n}"), format!("{}{on}", item.name), n == q.at)
+            .on_press(move |s: &mut Ui, tx: &mut Tx| s.jump_to(n, true, tx))
+    });
+    lines.collect()
+}
+
 fn menu(s: &Ui, w: &Watching, which: Menu, room: Room) -> El {
     let tracks = |kind: TrackKind| {
         w.choices(kind).into_iter().map(move |c| {
@@ -518,6 +541,8 @@ fn menu(s: &Ui, w: &Watching, which: Menu, room: Room) -> El {
             each.collect()
         }
         Menu::Queue => match &s.queue {
+            // Channels have an order of their own, and none is ever through.
+            Some(q) if w.live => channel_lines(s, q),
             Some(q) => std::iter::once(queue_head(q)).chain(queue_lines(q)).collect(),
             None => return el(),
         },

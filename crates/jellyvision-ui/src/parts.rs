@@ -75,11 +75,12 @@ pub(crate) fn picture(s: &Ui, image: Option<&ImageRef>, w: f32, h: f32, kind: It
         return frame.center().child(icon(kind_icon(kind), 34.0).color(t.faint));
     };
     match s.art.get(&s.engine, image, s.frame.get()) {
-        Some(ready) => frame.child(
-            el().key("picture")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .pixels_fit(ready.pixels(), SurfaceFit::Fill),
-        ),
+        Some(ready) => {
+            // Channels have logos, in all shapes, and cutting pieces off makes them unreadable.
+            let fit = if kind == ItemKind::TvChannel { SurfaceFit::Fit } else { SurfaceFit::Fill };
+            let whole = el().key("picture").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+            frame.child(whole.pixels_fit(ready.pixels(), fit))
+        }
         None => frame,
     }
 }
@@ -95,6 +96,7 @@ fn kind_icon(kind: ItemKind) -> &'static Icon {
         ItemKind::Person | ItemKind::MusicArtist => &PERSON,
         ItemKind::MusicAlbum | ItemKind::Audio => &MUSIC,
         ItemKind::Playlist => &PLAYLIST,
+        ItemKind::TvChannel | ItemKind::Program => &LIVE,
         ItemKind::Movie | ItemKind::Video | ItemKind::MusicVideo => &FILM,
         _ => &FOLDER,
     }

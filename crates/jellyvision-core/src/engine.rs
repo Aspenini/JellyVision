@@ -4,10 +4,10 @@ use crate::{Account, Config, Dirs, Quality, SecretStore};
 use bytes::Bytes;
 use jellyvision_api::{
     ApiError, AuthResult, Client, Device, ImageRef, Item, ItemKind, LyricLine, MediaSegment, MediaSource, MediaStream,
-    PlayMethod, PlaybackReport, Streams, UserData, normalize_server_url, seconds_to_ticks,
+    PlayMethod, PlaybackReport, Streams, Timer, UserData, moment, normalize_server_url, seconds_to_ticks, stamp,
 };
 use jellyvision_cache::{Artwork, CacheError, Card, Facets, PendingMark, Store, View, sync};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
@@ -20,6 +20,9 @@ const ROW: usize = 24;
 /// Songs to play in one go: a day or two of them.
 const GATHER: usize = 1000;
 const MIX: usize = 200;
+/// Channels of a guide. Some people have thousands, and look at the first few.
+const CHANNELS: usize = 1500;
+const RECORDINGS: usize = 300;
 /// How long typing has to rest before the server is asked to search too.
 const PAUSE: Duration = Duration::from_millis(250);
 /// How often a library is checked for changes while the app stays open.
@@ -61,6 +64,16 @@ pub enum Command {
     Gather(Gather),
     /// Asks for [`Event::Lyrics`] of a song.
     Lyrics(String),
+    /// Asks for [`Event::Guide`], for a span between two times.
+    Guide {
+        from: i64,
+        to: i64,
+    },
+    /// Asks for [`Event::Recordings`].
+    Recordings,
+    /// Asks for [`Event::Schedule`].
+    Schedule,
+    Record(Record),
     /// Asks for [`Event::Playlists`].
     Playlists,
     AddToPlaylist {
@@ -89,6 +102,46 @@ pub enum Gather {
     By(String),
     /// Songs that go well with it.
     Mix(String),
+}
+
+/// Changes to what gets recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Record {
+    /// A programme.
+    Once(String),
+    /// Every programme of the series this one is from.
+    Series(String),
+    /// A [`Timer`] for one programme.
+    Cancel(String),
+    CancelSeries(String),
+}
+
+/// What is on between two times, in seconds since 1970.
+#[derive(Clone, Debug, Default)]
+pub struct Guide {
+    pub from: i64,
+    pub to: i64,
+    pub channels: Arc<[Channel]>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Channel {
+    pub item: Item,
+    /// One after the other. There may be gaps, and none at all without a guide on the server.
+    pub shows: Vec<Show>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Show {
+    pub item: Item,
+    pub start: i64,
+    pub end: i64,
+}
+
+impl Channel {
+    pub fn on_at(&self, time: i64) -> Option<&Show> {
+        self.shows.iter().find(|s| s.start <= time && time < s.end)
+    }
 }
 
 /// Where to add something.
@@ -236,6 +289,8 @@ pub struct Playback {
     /// Which of the item's versions this is.
     pub source: String,
     session: Option<String>,
+    /// The server's name for the channel it has tuned in to.
+    live: Option<String>,
 }
 
 impl std::fmt::Debug for Playback {
@@ -293,6 +348,17 @@ pub enum Event {
         song: String,
         lines: Vec<LyricLine>,
     },
+    Guide(Guide),
+    Recordings(Vec<Item>),
+    /// What is going to be recorded: single programmes, and series.
+    Schedule {
+        timers: Vec<Timer>,
+        series: Vec<Timer>,
+    },
+    /// The change was made. Guide and schedule are out of date now.
+    Recorded(Record),
+    /// The guide, the recordings or the schedule couldn't be had.
+    LiveFailed(String),
     Playlists(Vec<Item>),
     /// Something was added to the playlist of this name.
     AddedTo(String),
@@ -448,6 +514,7 @@ struct Session {
     search: Slot,
     play: Slot,
     lyrics: Slot,
+    guide: Slot,
     reports: UnboundedSender<Due>,
     edits: UnboundedSender<(String, PlaylistEdit)>,
     _sync: Slot,
@@ -570,6 +637,7 @@ impl Core {
             search: Slot::default(),
             play: Slot::default(),
             lyrics: Slot::default(),
+            guide: Slot::default(),
             reports,
             edits,
             _sync: sync,
@@ -768,6 +836,9 @@ impl Session {
                     if let Some(session) = old.session.as_deref().filter(|_| old.method == PlayMethod::Transcode) {
                         let _ = shared.client.stop_converting(session).await;
                     }
+                    if let Some(live) = &old.live {
+                        let _ = shared.client.close_live(live).await;
+                    }
                 }));
             }
             // Only fails if the task sending them panicked, and then there is nothing left to do.
@@ -787,6 +858,40 @@ impl Session {
                 let lines = shared.client.lyrics(&song).await.map(|l| l.lyrics).unwrap_or_default();
                 shared.out.send(Event::Lyrics { song, lines });
             }),
+            Command::Guide { from, to } => self.guide.run(async move {
+                let found = shared.guide(from, to).await;
+                shared.tell(found.map(Event::Guide));
+            }),
+            Command::Recordings => {
+                drop(tokio::spawn(async move {
+                    let found = shared.client.recordings(RECORDINGS).await;
+                    shared.tell(found.map(Event::Recordings));
+                }));
+            }
+            Command::Schedule => {
+                drop(tokio::spawn(async move {
+                    let found = tokio::try_join!(shared.client.timers(false), shared.client.timers(true));
+                    shared.tell(found.map(|(timers, series)| Event::Schedule { timers, series }));
+                }));
+            }
+            Command::Record(what) => {
+                drop(tokio::spawn(async move {
+                    let done = match &what {
+                        Record::Once(show) => shared.client.record(show, false).await,
+                        Record::Series(show) => shared.client.record(show, true).await,
+                        Record::Cancel(timer) => shared.client.cancel_timer(timer, false).await,
+                        Record::CancelSeries(timer) => shared.client.cancel_timer(timer, true).await,
+                    };
+                    shared.out.send(match &done {
+                        Ok(()) => Event::Recorded(what),
+                        Err(ApiError::Status(403)) => {
+                            Event::Error("Your account isn't allowed to change what gets recorded.".into())
+                        }
+                        Err(e) => Event::Error(format!("That couldn't be changed: {e}")),
+                    });
+                    shared.heard(done);
+                }));
+            }
             Command::Playlists => {
                 drop(tokio::spawn(async move {
                     if let Some(all) = shared.heard(shared.client.playlists().await) {
@@ -1172,6 +1277,36 @@ impl Shared {
         }
     }
 
+    // ---- Live television ----
+
+    /// Passes on an answer, or why there is none.
+    fn tell(&self, answer: Result<Event, ApiError>) {
+        let event = match &answer {
+            Ok(_) => None,
+            Err(e) => Some(Event::LiveFailed(e.to_string())),
+        };
+        self.out.send(self.heard(answer).or(event).expect("one of the two is there"));
+    }
+
+    async fn guide(&self, from: i64, to: i64) -> Result<Guide, ApiError> {
+        let (start, end) = (stamp(from), stamp(to));
+        let (channels, shows) = tokio::try_join!(self.client.channels(CHANNELS), self.client.programmes(&start, &end))?;
+        let mut on: HashMap<String, Vec<Show>> = HashMap::new();
+        for item in shows {
+            let times = item.start_date.as_deref().and_then(moment).zip(item.end_date.as_deref().and_then(moment));
+            let (Some((start, end)), Some(channel)) = (times, item.channel_id.clone()) else { continue };
+            if start < end {
+                on.entry(channel).or_default().push(Show { item, start, end });
+            }
+        }
+        let channels = channels.into_iter().map(|item| {
+            let mut shows = on.remove(&item.id).unwrap_or_default();
+            shows.sort_by_key(|s| s.start);
+            Channel { item, shows }
+        });
+        Ok(Guide { from, to, channels: channels.collect() })
+    }
+
     // ---- Playback ----
 
     async fn playback(
@@ -1199,9 +1334,11 @@ impl Shared {
             .ok_or(ApiError::Status(404))?;
         let converted = source.transcoding_url.is_some() && (transcode || !source.supports_direct_play);
         let (audio, subtitle) = (choose_audio(&source, want), choose_subtitle(&source, want));
-        if converted {
+        let live = source.live_stream_id.clone();
+        // A channel's streams are mostly anybody's guess, and asking twice takes seconds.
+        if converted && (live.is_none() || want.audio.is_some() || want.subtitle.is_some()) {
             // Now that the streams are known, ask again for the right ones.
-            let streams = Streams { source: &source.id, audio, subtitle };
+            let streams = Streams { source: &source.id, audio, subtitle, live: live.as_deref() };
             info = self.client.playback_info(id, quality.max_bitrate(), false, Some(&streams)).await?;
             let same = info.media_sources.iter().position(|s| s.id == source.id).unwrap_or(0);
             source = info.media_sources.get(same).cloned().ok_or(ApiError::Status(404))?;
@@ -1248,7 +1385,7 @@ impl Shared {
         let position = jellyvision_api::ticks_to_seconds(item.user_data.playback_position_ticks);
         Ok(Playback {
             url: self.relay.of(&url),
-            start: if from_start { 0.0 } else { position },
+            start: if from_start || live.is_some() { 0.0 } else { position },
             subtitles,
             audio,
             drawn,
@@ -1257,6 +1394,7 @@ impl Shared {
             next,
             source: source.id.clone(),
             session: info.play_session_id.clone(),
+            live: live.or(source.live_stream_id),
             item,
         })
     }
@@ -1299,10 +1437,11 @@ impl Shared {
             position_ticks: seconds_to_ticks(tick.time),
             is_paused: tick.paused,
             is_muted: tick.muted,
-            can_seek: true,
+            can_seek: p.live.is_none(),
             play_method: p.method,
             audio_stream_index: None,
             subtitle_stream_index: None,
+            live_stream_id: p.live.clone(),
         };
         let id = p.item.id.clone();
         let keep = async |data: UserData| {
@@ -1312,7 +1451,9 @@ impl Shared {
             self.out.send(Event::UserData { id: id.clone(), data });
             self.library_version.send_modify(|v| *v += 1);
         };
-        if tick.kind == TickKind::Stop {
+        // Nobody carries on with a channel where they left it.
+        let stopped = tick.kind == TickKind::Stop && p.live.is_none();
+        if stopped {
             // Our own idea of the place first: the server may be gone, or the app before it answers.
             let total = p.item.run_time_ticks.filter(|t| *t > 0);
             let percent = total.map(|t| report.position_ticks as f64 / t as f64 * 100.0);
@@ -1331,7 +1472,7 @@ impl Shared {
             TickKind::Stop => self.client.report_stop(&report).await,
         };
         self.heard(sent);
-        if tick.kind != TickKind::Stop {
+        if !stopped {
             return;
         }
         // Whether it now counts as watched is the server's call.

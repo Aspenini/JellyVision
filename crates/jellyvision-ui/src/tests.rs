@@ -845,6 +845,71 @@ fn music_plays_below_the_pages_with_its_words_and_queue() {
 }
 
 #[test]
+fn channels_can_be_watched_looked_up_and_recorded() {
+    let mut t = Test::home();
+    t.click("rail-page-live");
+    t.until("the channels", |t| t.has("channel-channel00"));
+    t.click("love-channel02");
+    t.until("the heart", |t| t.server.is_favorite("channel02"));
+    t.click("channel-channel01");
+    let channel = |t: &Test| t.rt.state.watching.as_ref().filter(|w| w.playback.is_some()).map(|w| w.id.clone());
+    t.until("the second channel", |t| channel(t).as_deref() == Some("channel01") && t.has("player-programme"));
+    assert!(!t.has("player-scrub") && !t.has("player-speed") && !t.has("player-on-10"));
+    let reported = |t: &Test, what: &str| t.server.posted(&format!("/Sessions/Playing{what}"));
+    t.until("the report", |t| !reported(t, "").is_empty());
+    assert_eq!(reported(&t, "")[0]["LiveStreamId"], "live-session1");
+
+    // There is nothing to seek in, and Page Down is the next channel.
+    let before = t.player.last();
+    t.press(Key::Right);
+    assert_eq!(t.player.last(), before);
+    t.press(Key::PageDown);
+    t.until("the third channel", |t| channel(t).as_deref() == Some("channel02"));
+    t.until("the end of the second", |t| !reported(t, "/Stopped").is_empty());
+    assert_eq!(reported(&t, "/Stopped")[0]["LiveStreamId"], "live-session1");
+    // The player can't take it as it is: the server has to let go of it before it converts.
+    t.player.set(|s| s.phase = Phase::Failed("no".into()));
+    t.until("letting go", |t| t.server.posted("/LiveStreams/Close") == ["live-session2"]);
+    t.until("the converted one", |t| channel(t).as_deref() == Some("channel02"));
+    t.press(Key::Escape);
+    t.until("the channels again", |t| t.has("channel-channel00"));
+
+    t.click("live-Guide");
+    let show = |t: &Test, n: usize| {
+        let guide = t.rt.state.live.guide.as_ref().unwrap();
+        format!("show-{}", guide.channels[0].shows[n].item.id)
+    };
+    t.until("the guide", |t| t.has(&show(t, 1)));
+    let next = show(&t, 1);
+    t.click(&next);
+    t.until("the dialog", |t| t.has("show"));
+    t.click("show-record");
+    t.until("the mark", |t| t.says("Will be recorded") && t.says("Don't record"));
+    t.click("show-series");
+    t.until("the series", |t| t.says("Don't record the series"));
+    t.click("show-first");
+    assert!(!t.has("show"));
+    let from = t.rt.state.live.guide.as_ref().unwrap().from;
+    t.click("guide-later");
+    t.until("later", |t| t.rt.state.live.guide.as_ref().unwrap().from > from);
+    t.click("guide-day-Tomorrow");
+    t.until("tomorrow", |t| t.rt.state.live.guide.as_ref().unwrap().from - from >= 24 * 3600);
+
+    t.click("live-Scheduled");
+    t.until("both", |t| t.says("Programmes") && t.says("Every episode on Harbour One"));
+    let cancel = |t: &Test| {
+        t.rt.elements().into_iter().filter_map(|e| e.key.map(|k| k.to_string())).find(|k| k.starts_with("cancel-"))
+    };
+    let key = cancel(&t).unwrap();
+    t.click(&key);
+    t.until("one less", |t| !t.has(&key) && cancel(t).is_some());
+    t.click("live-Recordings");
+    t.until("the recordings", |t| t.has("recording-recording1"));
+    t.click("recording-recording1");
+    t.until("its page", |t| t.has("play"));
+}
+
+#[test]
 fn chapters_can_be_picked_and_stepped_through() {
     let mut t = Test::home();
     t.play_next_up();
