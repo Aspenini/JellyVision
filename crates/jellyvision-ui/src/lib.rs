@@ -10,6 +10,7 @@ mod format;
 mod icons;
 mod pages;
 mod parts;
+mod queue;
 mod state;
 #[cfg(test)]
 mod tests;

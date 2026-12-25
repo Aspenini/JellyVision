@@ -144,6 +144,7 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
             out.child(text(overview.to_owned()).font(font::BODY).color(t.soft).max_w(w.min(640.0)).wrap().max_lines(7));
     }
 
+    let several = playable(d);
     // A series plays its next episode.
     let target = if item.kind.is_playable() { Some(item) } else { next_episode(&d.episodes) };
     let mut buttons = row().gap(10.0).mt(6.0).flex_wrap();
@@ -167,6 +168,18 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
                     .on_press(move |s: &mut Ui, tx: &mut Tx| s.play(&again, true, tx)),
             );
         }
+    }
+    if several.len() > 1 {
+        if target.is_none() {
+            buttons = buttons.child(
+                button(s, "play", Some(&PLAY), "Play all", true)
+                    .on_press(|s: &mut Ui, tx: &mut Tx| s.play_page(None, false, tx)),
+            );
+        }
+        buttons = buttons.child(
+            round(s, "shuffle", &SHUFFLE, "Shuffle", false)
+                .on_press(|s: &mut Ui, tx: &mut Tx| s.play_page(None, true, tx)),
+        );
     }
     let (watched, loved): (Item, Item) = (item.clone(), item.clone());
     let (played, favorite) = (item.user_data.played, item.user_data.is_favorite);
@@ -200,6 +213,26 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
         })));
     }
     out
+}
+
+/// What on a page can be played one after another.
+fn playable(d: &Detail) -> Vec<Item> {
+    let all = match d.item.kind {
+        ItemKind::Series => &d.episodes,
+        ItemKind::BoxSet => d.titles.as_deref().unwrap_or_default(),
+        _ => return Vec::new(),
+    };
+    all.iter().filter(|i| i.kind.is_playable()).cloned().collect()
+}
+
+impl Ui {
+    /// Plays everything on the open page, from the item `id` on or from the first.
+    pub(crate) fn play_page(&mut self, id: Option<&str>, shuffle: bool, tx: &mut Tx) {
+        let Some(d) = &self.detail else { return };
+        let all = playable(d);
+        let at = id.and_then(|id| all.iter().position(|i| i.id == id)).unwrap_or(0);
+        self.play_all(all, at, shuffle, tx);
+    }
 }
 
 /// Everything in a collection, or by a person.

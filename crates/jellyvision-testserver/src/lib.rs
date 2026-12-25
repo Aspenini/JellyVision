@@ -379,13 +379,13 @@ fn convert(source: &mut Value, id: &str, session: &str, body: &Value) {
     source["TranscodingUrl"] = json!(url);
 }
 
-/// The same films every time, so tests and renders can be compared.
 /// A picture every ten seconds, a hundred to a sheet, as the server makes them.
 fn trickplay(id: &str) -> Value {
     json!({ id: { "320": { "Width": 320, "Height": 180, "TileWidth": 10, "TileHeight": 10,
         "ThumbnailCount": 720, "Interval": 10_000, "Bandwidth": 1000 } } })
 }
 
+/// The same films every time, so tests and renders can be compared.
 fn catalogue(movies: usize) -> Vec<Value> {
     const FIRST: [&str; 20] = [
         "Silent",

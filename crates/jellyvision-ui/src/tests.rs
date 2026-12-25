@@ -623,6 +623,45 @@ fn the_screen_fits_the_video_only_in_full_screen_and_when_told_to() {
 }
 
 #[test]
+fn a_collection_plays_through_and_its_queue_can_be_changed() {
+    let mut t = Test::home();
+    t.click("rail-page-library-library-collections");
+    t.until("the collections", |t| t.has("collection1"));
+    t.click("collection1");
+    t.until("the collection", |t| t.has("shuffle"));
+    t.click("play");
+    let now = |t: &Test| t.rt.state.watching.as_ref().map(|w| w.id.clone()).unwrap_or_default();
+    t.until("the first", |t| {
+        now(t) == "movie00007"
+            && t.rt.state.watching.as_ref().is_some_and(|w| w.status.phase == Phase::Playing && w.playback.is_some())
+    });
+    t.click("player-queue");
+    assert!(t.says("1 of 4"));
+    t.click("queue-out-1");
+    assert!(t.says("1 of 3"));
+    t.click("queue-repeat");
+    t.click("player-next");
+    t.until("the third film", |t| {
+        now(t) == "movie00107"
+            && t.rt.state.watching.as_ref().is_some_and(|w| w.status.phase == Phase::Playing && w.playback.is_some())
+    });
+    t.player.set(|s| s.phase = Phase::Ended);
+    t.until("the last", |t| {
+        now(t) == "movie00157"
+            && t.rt.state.watching.as_ref().is_some_and(|w| w.status.phase == Phase::Playing && w.playback.is_some())
+    });
+    t.player.set(|s| s.phase = Phase::Ended);
+    t.until("the first again", |t| now(t) == "movie00007");
+    t.click("player-queue");
+    t.click("queue-shuffle");
+    assert_eq!(t.rt.state.queue.as_ref().unwrap().at, 0);
+    t.press(Key::Escape);
+    t.press(Key::Escape);
+    assert!(t.rt.state.queue.is_none());
+    t.until("the collection again", |t| t.has("shuffle"));
+}
+
+#[test]
 fn chapters_can_be_picked_and_stepped_through() {
     let mut t = Test::home();
     t.play_next_up();

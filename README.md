@@ -37,7 +37,7 @@ the Secret Service.
 | Volume, mute | `+`, `-`, `M` | |
 | Next audio track, next subtitles | `A`, `S` | |
 | Subtitles earlier, later | `G`, `H` | |
-| Skip the intro, next episode | `I`, `N` | |
+| Skip the intro, next, previous | `I`, `N`, `P` | |
 | Full screen | `F` in the player, F11 anywhere | |
 
 ## How it is put together

@@ -2,9 +2,11 @@ use crate::art;
 use crate::format;
 use crate::icons::*;
 use crate::parts::Room;
+use crate::queue::Repeat;
 use crate::state::Ui;
 use crate::theme::font;
 use crate::watch::{Menu, Pick, Watching};
+use jellyvision_core::ItemKind;
 use jellyvision_player::{Phase, TrackKind};
 use rune::{Color, Cursor, Drag, El, Icon, Phase as Press, SurfaceFit, Transition, Tx, col, el, icon, row, text};
 use std::f32::consts::PI;
@@ -59,8 +61,9 @@ pub(super) fn view(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
         out = out.child(top(w, room)).child(bottom(s, w, room, full));
     }
     let lift = if w.controls { 150.0 } else { 40.0 };
-    let offer = if let Some(next) = w.up_next() {
-        let label = format!("Next: {}  {}", format::episode_number(next).unwrap_or_default(), next.name);
+    let offer = if let Some(next) = s.up_next() {
+        let number = format::episode_number(next).map(|n| format!("{n}  ")).unwrap_or_default();
+        let label = format!("Next: {number}{}", next.name);
         Some(pill("next-episode", &NEXT, label).on_press(|s: &mut Ui, tx: &mut Tx| s.play_next(tx)))
     } else {
         w.intro_end()
@@ -144,6 +147,12 @@ fn bottom(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
         control("player-toggle", if paused { &PLAY } else { &PAUSE }, if paused { "Play" } else { "Pause" }, 56.0)
             .on_press(|s: &mut Ui, tx: &mut Tx| s.toggle_pause(tx)),
     );
+    if s.queue.is_some() && !compact {
+        left = left.child(
+            control("player-previous", &PREVIOUS, "Previous", 46.0)
+                .on_press(|s: &mut Ui, tx: &mut Tx| s.play_previous(tx)),
+        );
+    }
     if !compact {
         left = left.child(jump("player-back-10", "−10", "Back 10 seconds", -10.0)).child(jump(
             "player-on-10",
@@ -153,8 +162,9 @@ fn bottom(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
         ));
     }
     let left = left
-        .children(w.playback.as_ref().and_then(|p| p.next.as_ref()).map(|_| {
-            control("player-next", &NEXT, "Next episode", 46.0).on_press(|s: &mut Ui, tx: &mut Tx| s.play_next(tx))
+        .children(s.next_item().map(|next| {
+            let label = if next.kind == ItemKind::Episode && s.queue.is_none() { "Next episode" } else { "Next" };
+            control("player-next", &NEXT, label, 46.0).on_press(|s: &mut Ui, tx: &mut Tx| s.play_next(tx))
         }))
         .children((!compact).then(|| clock().ml(10.0)));
     let mut right = row().gap(4.0).items_center();
@@ -169,6 +179,9 @@ fn bottom(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
     }
     if !w.chapters().is_empty() {
         right = right.child(menu_button("player-chapters", &CHAPTERS, "Chapters", Menu::Chapters));
+    }
+    if s.queue.is_some() {
+        right = right.child(menu_button("player-queue", &QUEUE, "Queue", Menu::Queue));
     }
     right = right.child(menu_button("player-speed", &SPEED, "Speed", Menu::Speed)).child(
         control(
@@ -456,6 +469,53 @@ fn menu(s: &Ui, w: &Watching, which: Menu, room: Room) -> El {
             });
             each.collect()
         }
+        Menu::Queue => {
+            let Some(q) = &s.queue else { return el() };
+            let (glyph, repeat) = match q.repeat {
+                Repeat::Off => (&REPEAT, "Repeat: off"),
+                Repeat::All => (&REPEAT, "Repeat: all"),
+                Repeat::One => (&REPEAT_ONE, "Repeat: this one"),
+            };
+            let lit = |button: El, on: bool| if on { button.fill(white(0.24)) } else { button };
+            let mixed = q.is_shuffled();
+            let head = row()
+                .h(50.0)
+                .pl(14.0)
+                .pr(4.0)
+                .gap(6.0)
+                .items_center()
+                .child(text(format!("{} of {}", q.at + 1, q.items.len())).font(font::META).color(white(0.72)).grow(1.0))
+                .child(lit(control("queue-shuffle", &SHUFFLE, "Shuffle", 40.0), mixed).on_press(Ui::toggle_shuffle))
+                .child(
+                    lit(control("queue-repeat", glyph, repeat, 40.0), q.repeat != Repeat::Off)
+                        .on_press(Ui::cycle_repeat),
+                );
+            // The ones around the present one: nobody scrolls through a thousand here.
+            let from = q.at.saturating_sub(20);
+            let around = q.items.iter().enumerate().skip(from).take(120).map(|(n, item)| {
+                let name = match format::episode_number(item) {
+                    Some(number) => format!("{}  {number}", format::title(item)),
+                    None => item.name.clone(),
+                };
+                let now = n == q.at;
+                let pick = line(format!("queue-{n}"), name, now).grow(1.0).min_w(0.0).on_press(
+                    move |s: &mut Ui, tx: &mut Tx| {
+                        if s.queue.as_ref().is_some_and(|q| q.at != n) {
+                            s.jump_to(n, false, tx);
+                        }
+                    },
+                );
+                let out = control(&format!("queue-out-{n}"), &CLOSE, "Take out of the queue", 38.0);
+                row().h(44.0).items_center().child(pick).children((!now).then(|| {
+                    out.on_press(move |s: &mut Ui| {
+                        if let Some(q) = &mut s.queue {
+                            q.remove(n);
+                        }
+                    })
+                }))
+            });
+            std::iter::once(head).chain(around).collect()
+        }
         Menu::Speed => SPEEDS
             .iter()
             .map(|&speed| {
@@ -473,7 +533,7 @@ fn menu(s: &Ui, w: &Watching, which: Menu, room: Room) -> El {
         .key("player-menu")
         .role("menu")
         .pin(None, None, Some(room.gutter), Some(88.0))
-        .w(280.0_f32.min(room.w - room.gutter * 2.0))
+        .w(if which == Menu::Queue { 400.0_f32 } else { 280.0 }.min(room.w - room.gutter * 2.0))
         .max_h((room.h - 160.0).max(120.0))
         .padding(8.0)
         .radius(16.0)

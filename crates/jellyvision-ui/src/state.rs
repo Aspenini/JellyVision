@@ -1,4 +1,5 @@
 use crate::art::{self, Art};
+use crate::queue::Queue;
 use crate::theme::{Theme, theme};
 use crate::video::Video;
 use crate::watch::Watching;
@@ -104,6 +105,8 @@ pub struct Ui {
     pub(crate) query: TextEdit,
     pub(crate) results: Option<Results>,
     pub(crate) watching: Option<Watching>,
+    /// Several things to play. Without one, an episode is still followed by the next.
+    pub(crate) queue: Option<Queue>,
     /// Whether the window fills the screen, as of the last view.
     pub(crate) full: Cell<bool>,
     /// The frame rate the screen was asked to fit.
@@ -147,6 +150,7 @@ impl Ui {
             query: TextEdit::default(),
             results: None,
             watching: None,
+            queue: None,
             full: Cell::new(false),
             fitted: None,
             devices: Arc::new([]),

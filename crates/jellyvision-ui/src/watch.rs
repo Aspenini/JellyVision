@@ -1,5 +1,6 @@
 //! What happens around a playing video: starting, reporting, skipping, going on to the next.
 
+use crate::queue::Repeat;
 use crate::state::Ui;
 use jellyvision_core::{Command, Item, Offer, Playback, Tick, TickKind, Want};
 use jellyvision_player::{Media, Phase, Status, SubtitleFile, Track, TrackKind};
@@ -20,6 +21,7 @@ pub(crate) enum Menu {
     Subtitles,
     Speed,
     Chapters,
+    Queue,
 }
 
 /// A sound track or subtitles to pick from, whoever has them.
@@ -154,13 +156,11 @@ impl Watching {
         self.segment("Intro").map(|(_, end)| end)
     }
 
-    /// The next episode, once this one is as good as over.
-    pub fn up_next(&self) -> Option<&Item> {
+    pub fn is_nearly_over(&self) -> bool {
         let left = self.duration() - self.status.time;
-        let over = self.status.phase == Phase::Ended
+        self.status.phase == Phase::Ended
             || self.segment("Outro").is_some()
-            || self.duration() > NEAR_END * 4.0 && left < NEAR_END;
-        self.playback.as_ref()?.next.as_ref().filter(|_| over)
+            || self.duration() > NEAR_END * 4.0 && left < NEAR_END
     }
 
     /// Where each chapter starts, with its name. A single one says nothing.
@@ -180,6 +180,12 @@ impl Watching {
 
 impl Ui {
     pub(crate) fn play(&mut self, item: &Item, from_start: bool, tx: &mut Tx) {
+        self.queue = None;
+        self.start(item, from_start, tx);
+    }
+
+    /// Plays an item without touching the queue it may be from.
+    pub(crate) fn start(&mut self, item: &Item, from_start: bool, tx: &mut Tx) {
         self.report_stop();
         self.watching = Some(Watching::new(item.id.clone(), crate::format::title(item).to_owned(), self.clock));
         self.ask_to_play(item.id.clone(), from_start, false, (None, None));
@@ -229,13 +235,6 @@ impl Ui {
         } else {
             let track = if let Pick::Player(track) = pick { Some(track) } else { None };
             self.video.with(|p| p.select(kind, track));
-        }
-    }
-
-    pub(crate) fn play_next(&mut self, tx: &mut Tx) {
-        let next = self.watching.as_ref().and_then(|w| w.playback.as_ref()?.next.clone());
-        if let Some(next) = next {
-            self.play(&next, true, tx);
         }
     }
 
@@ -357,10 +356,13 @@ impl Ui {
                 }
             }
             Phase::Ended if w.reported.is_some() => {
-                if self.config.autoplay_next && w.playback.as_ref().is_some_and(|p| p.next.is_some()) {
-                    self.play_next(tx);
-                } else if w.playback.as_ref().is_some_and(|p| p.next.is_none()) {
+                let queued = self.queue.as_ref();
+                if let Some(q) = queued.filter(|q| q.repeat == Repeat::One) {
+                    self.jump_to(q.at, true, tx);
+                } else if self.next_item().is_none() {
                     self.stop_watching(tx);
+                } else if queued.is_some() || self.config.autoplay_next {
+                    self.play_next(tx);
                 } else {
                     self.report_stop();
                     self.show_controls(tx);
@@ -406,6 +408,7 @@ impl Ui {
         }
         self.report_stop();
         self.watching = None;
+        self.queue = None;
         self.video.stop();
         tx.set_keep_awake(false);
         tx.set_cursor(None);
@@ -562,6 +565,7 @@ impl Ui {
                 "+" | "=" => self.set_volume(volume + 5.0, tx),
                 "-" => self.set_volume(volume - 5.0, tx),
                 "n" => self.play_next(tx),
+                "p" => self.play_previous(tx),
                 "i" => {
                     if let Some(end) = self.watching.as_ref().and_then(Watching::intro_end) {
                         self.seek(end, true);
@@ -571,6 +575,7 @@ impl Ui {
             },
             Key::Media(MediaKey::PlayPause | MediaKey::Play | MediaKey::Pause) => self.toggle_pause(tx),
             Key::Media(MediaKey::Next) => self.play_next(tx),
+            Key::Media(MediaKey::Previous) => self.play_previous(tx),
             Key::Media(MediaKey::FastForward) => self.skip(30.0, tx),
             Key::Media(MediaKey::Rewind) => self.skip(-10.0, tx),
             Key::Media(MediaKey::Stop) => self.stop_watching(tx),
@@ -607,6 +612,6 @@ impl Ui {
             .playback
             .as_ref()
             .map_or_else(|| Item { id: w.id.clone(), name: w.title.clone(), ..Item::default() }, |p| p.item.clone());
-        self.play(&item, false, tx);
+        self.start(&item, false, tx);
     }
 }
