@@ -24,13 +24,22 @@ pub enum PlayerError {
 pub struct Media {
     pub url: String,
     pub start: f64,
-    /// Subtitle files that aren't inside the video: address, title, language.
-    pub subtitles: Vec<(String, String, String)>,
+    /// Subtitle files that aren't inside the video.
+    pub subtitles: Vec<SubtitleFile>,
     /// Preferred languages, best first, as ISO 639 codes.
     pub audio_languages: Vec<String>,
     pub subtitle_languages: Vec<String>,
     /// Off keeps subtitles hidden until the user picks one.
     pub show_subtitles: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct SubtitleFile {
+    pub url: String,
+    pub title: String,
+    pub language: String,
+    /// Shows from the start.
+    pub selected: bool,
 }
 
 /// Addresses can carry a session.
@@ -40,18 +49,21 @@ impl std::fmt::Debug for Media {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TrackKind {
+    #[default]
     Audio,
     Subtitle,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Track {
     pub id: i64,
     pub kind: TrackKind,
     pub label: String,
     pub selected: bool,
+    /// The address it came from, for a [`SubtitleFile`].
+    pub file: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

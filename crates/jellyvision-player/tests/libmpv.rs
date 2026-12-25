@@ -2,7 +2,7 @@
 //! Skipped, saying so, where libmpv isn't installed.
 
 use jellyvision_player::{
-    FrameSink, Media, MemoryFrame, MpvPlayer, Options, Phase, Player, PlayerError, Status, TrackKind,
+    FrameSink, Media, MemoryFrame, MpvPlayer, Options, Phase, Player, PlayerError, Status, SubtitleFile, TrackKind,
 };
 use std::io::{BufRead, BufReader, Write};
 use std::sync::{Arc, Mutex};
@@ -94,6 +94,32 @@ fn a_file_that_cannot_play_says_why() {
     answer.join().unwrap();
     let s = wait(&p, "failure", |s| matches!(s.phase, Phase::Failed(_)));
     assert!(matches!(s.phase, Phase::Failed(why) if !why.is_empty()));
+}
+
+/// As the server hands them over beside a converted video.
+#[test]
+fn subtitle_files_are_listed_and_only_the_chosen_one_shows() {
+    let Some((mut p, _)) = player() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, selected| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, "1\n00:00:00,000 --> 00:01:00,000\nHello\n").unwrap();
+        let (url, title) = (path.to_str().unwrap().to_owned(), name.to_owned());
+        SubtitleFile { url, title, language: "eng".into(), selected }
+    };
+    for chosen in [Some(1), None] {
+        let subtitles = vec![file("a.srt", false), file("b.srt", chosen.is_some())];
+        let urls: Vec<_> = subtitles.iter().map(|s| Some(s.url.clone())).collect();
+        p.load(&Media { subtitles, start: 2.0, ..media("color=size=64x64:duration=20") });
+        assert_eq!(p.status().time, 2.0, "it is where it will start");
+        let s =
+            wait(&p, "both files", |s| s.tracks.len() == 2 && s.tracks.iter().any(|t| t.selected) == chosen.is_some());
+        // libmpv numbers them as it likes; the address says which is which.
+        for (n, url) in urls.iter().enumerate() {
+            let t = s.tracks.iter().find(|t| t.file == *url).expect("every file is there");
+            assert_eq!((&*t.label, t.selected), (["a.srt", "b.srt"][n], chosen == Some(n)));
+        }
+    }
 }
 
 #[test]

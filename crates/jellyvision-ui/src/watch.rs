@@ -1,8 +1,8 @@
 //! What happens around a playing video: starting, reporting, skipping, going on to the next.
 
 use crate::state::Ui;
-use jellyvision_core::{Command, Item, Playback, Tick, TickKind};
-use jellyvision_player::{Media, Phase, Status, TrackKind};
+use jellyvision_core::{Command, Item, Offer, Playback, Tick, TickKind, Want};
+use jellyvision_player::{Media, Phase, Status, SubtitleFile, Track, TrackKind};
 use rune::{Key, KeyEvent, MediaKey, Tx};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +19,24 @@ pub(crate) enum Menu {
     Audio,
     Subtitles,
     Speed,
+}
+
+/// A sound track or subtitles to pick from, whoever has them.
+#[derive(Clone)]
+pub(crate) struct Choice {
+    pub label: String,
+    pub selected: bool,
+    pub pick: Pick,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pick {
+    /// Subtitles turned off.
+    None,
+    /// The player has it, by its own number.
+    Player(i64),
+    /// The server has to send another video, with this stream of the original in it.
+    Server(i32),
 }
 
 pub(crate) struct Watching {
@@ -38,6 +56,8 @@ pub(crate) struct Watching {
     skipped_intro: bool,
     /// The original wouldn't play, so the server is converting it.
     pub converting: bool,
+    /// Another version of the video is on its way, and takes over from this one where it is then.
+    pub switching: bool,
 }
 
 impl Watching {
@@ -56,7 +76,48 @@ impl Watching {
             reported_pause: false,
             skipped_intro: false,
             converting: false,
+            switching: false,
         }
+    }
+
+    /// What there is to pick from. Off isn't in it.
+    pub fn choices(&self, kind: TrackKind) -> Vec<Choice> {
+        let offer = |o: &Offer| Choice { label: o.title.clone(), selected: o.selected, pick: Pick::Server(o.stream) };
+        let playback = self.playback.as_deref();
+        // A converted video has the one sound track it was made with; the server has the others.
+        if let Some(p) = playback.filter(|p| kind == TrackKind::Audio && !p.audio.is_empty()) {
+            return p.audio.iter().map(offer).collect();
+        }
+        let own = self.status.tracks.iter().filter(|t| t.kind == kind);
+        // The player numbers files in an order of its own; the server's is the one people know.
+        let place = |t: &&Track| playback?.subtitles.iter().position(|s| Some(&s.url) == t.file.as_ref());
+        let mut own: Vec<_> = own.collect();
+        own.sort_by_key(place);
+        let own =
+            own.into_iter().map(|t| Choice { label: t.label.clone(), selected: t.selected, pick: Pick::Player(t.id) });
+        let drawn = playback.filter(|_| kind == TrackKind::Subtitle).into_iter().flat_map(|p| &p.drawn);
+        own.chain(drawn.map(offer)).collect()
+    }
+
+    /// The stream of the original that one of the player's subtitles was made from.
+    fn stream_of(&self, track: i64) -> Option<i32> {
+        let track = self.status.tracks.iter().find(|t| t.kind == TrackKind::Subtitle && t.id == track)?;
+        let file = track.file.as_deref()?;
+        self.playback.as_ref()?.subtitles.iter().find(|s| s.url == file).map(|s| s.stream)
+    }
+
+    /// The sound and subtitles of a converted video as they are now, by their streams.
+    fn streams(&self) -> (Option<i32>, Option<Option<i32>>) {
+        let selected = |kind| self.choices(kind).into_iter().find(|c| c.selected).map(|c| c.pick);
+        let stream = |pick| match pick {
+            Pick::Server(stream) => Some(stream),
+            Pick::Player(track) => self.stream_of(track),
+            Pick::None => None,
+        };
+        if self.playback.as_ref().is_none_or(|p| p.audio.is_empty()) {
+            return (None, None);
+        }
+        (selected(TrackKind::Audio).and_then(stream), Some(selected(TrackKind::Subtitle).and_then(stream)))
     }
 
     pub fn duration(&self) -> f64 {
@@ -93,7 +154,7 @@ impl Watching {
     }
 
     pub fn is_waiting(&self) -> bool {
-        self.error.is_none() && (self.status.phase == Phase::Loading || self.status.buffering)
+        self.error.is_none() && (self.switching || self.status.phase == Phase::Loading || self.status.buffering)
     }
 }
 
@@ -101,13 +162,54 @@ impl Ui {
     pub(crate) fn play(&mut self, item: &Item, from_start: bool, tx: &mut Tx) {
         self.report_stop();
         self.watching = Some(Watching::new(item.id.clone(), crate::format::title(item).to_owned(), self.clock));
-        self.ask_to_play(item.id.clone(), from_start, false);
+        self.ask_to_play(item.id.clone(), from_start, false, (None, None));
         tx.set_keep_awake(true);
         tx.blur();
     }
 
-    fn ask_to_play(&self, item: String, from_start: bool, transcode: bool) {
-        self.engine.send(Command::Play { item, quality: self.config.quality, from_start, transcode });
+    fn ask_to_play(
+        &self,
+        item: String,
+        from_start: bool,
+        transcode: bool,
+        (audio, subtitle): (Option<i32>, Option<Option<i32>>),
+    ) {
+        let want = Want {
+            audio_languages: languages(&self.config.audio_language),
+            subtitle_languages: languages(&self.config.subtitle_language),
+            show_subtitles: self.config.show_subtitles,
+            audio,
+            subtitle,
+        };
+        self.engine.send(Command::Play { item, quality: self.config.quality, from_start, transcode, want });
+    }
+
+    pub(crate) fn pick(&mut self, kind: TrackKind, pick: Pick) {
+        let Some(w) = &mut self.watching else { return };
+        w.menu = None;
+        if w.switching || w.choices(kind).iter().any(|c| c.selected && c.pick == pick) {
+            return;
+        }
+        let stream = match pick {
+            Pick::Server(stream) => Some(stream),
+            Pick::Player(track) => w.stream_of(track),
+            Pick::None => None,
+        };
+        // Subtitles drawn into the picture only leave it with another video.
+        let drawn = kind == TrackKind::Subtitle && w.playback.iter().any(|p| p.drawn.iter().any(|d| d.selected));
+        if matches!(pick, Pick::Server(_)) || drawn {
+            let (audio, subtitle) = w.streams();
+            let streams = match kind {
+                TrackKind::Audio => (stream, subtitle),
+                TrackKind::Subtitle => (audio, Some(stream)),
+            };
+            w.switching = true;
+            let id = w.id.clone();
+            self.ask_to_play(id, false, true, streams);
+        } else {
+            let track = if let Pick::Player(track) = pick { Some(track) } else { None };
+            self.video.with(|p| p.select(kind, track));
+        }
     }
 
     pub(crate) fn play_next(&mut self, tx: &mut Tx) {
@@ -120,20 +222,45 @@ impl Ui {
     pub(crate) fn on_playable(&mut self, playback: Arc<Playback>) -> bool {
         // Closed again, or something else was started, while the server was thinking.
         let Some(w) = self.watching.as_mut().filter(|w| w.id == playback.item.id) else { return false };
-        // A retry carries on from where the first attempt broke off.
-        let start = if w.converting && w.status.time > 0.0 { w.status.time } else { playback.start };
-        let languages = |l: &str| l.split(',').map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
+        let switched = std::mem::take(&mut w.switching);
+        // A retry carries on from where the first attempt broke off, and so does another version.
+        let start = if switched || w.converting && w.status.time > 0.0 { w.status.time } else { playback.start };
         self.video.load(Media {
             url: playback.url.clone(),
             start,
-            subtitles: playback.subtitles.clone(),
+            subtitles: playback
+                .subtitles
+                .iter()
+                .cloned()
+                .map(|s| SubtitleFile { url: s.url, title: s.title, language: s.language, selected: s.selected })
+                .collect(),
             audio_languages: languages(&self.config.audio_language),
             subtitle_languages: languages(&self.config.subtitle_language),
             show_subtitles: self.config.show_subtitles,
         });
-        w.playback = Some(playback);
-        w.reported = None;
+        let (paused, speed) = (w.status.paused, w.status.speed);
+        let old = w.playback.replace(playback);
+        if let Some(old) = old.filter(|_| switched) {
+            // To the user, and to the server, this is still the same sitting.
+            self.video.with(|p| {
+                p.set_speed(speed);
+                p.set_paused(paused);
+            });
+            self.engine.send(Command::Replaced(old));
+        } else {
+            w.reported = None;
+        }
         true
+    }
+
+    pub(crate) fn on_play_failed(&mut self, why: String) {
+        let Some(w) = &mut self.watching else { return };
+        if std::mem::take(&mut w.switching) {
+            // What was playing still is.
+            self.say(why);
+        } else {
+            w.error = Some(why);
+        }
     }
 
     /// Takes in what the player says. Returns whether anything visible changed.
@@ -206,11 +333,13 @@ impl Ui {
                 if w.converting {
                     w.error = Some(why);
                 } else {
+                    let streams = w.streams();
                     w.converting = true;
+                    w.switching = false;
                     w.status.phase = Phase::Loading;
                     w.playback = None;
                     let id = w.id.clone();
-                    self.ask_to_play(id, false, true);
+                    self.ask_to_play(id, false, true, streams);
                 }
             }
             _ => {}
@@ -303,15 +432,20 @@ impl Ui {
 
     /// Picks the track after the current one; subtitles pass through "off".
     fn cycle(&mut self, kind: TrackKind, tx: &mut Tx) {
-        let Some(w) = &self.watching else { return };
-        let tracks: Vec<_> = w.status.tracks.iter().filter(|t| t.kind == kind).collect();
-        let next = match tracks.iter().position(|t| t.selected) {
-            Some(n) if n + 1 < tracks.len() => Some(tracks[n + 1]),
+        let Some(w) = self.watching.as_ref().filter(|w| !w.switching) else { return };
+        let all = w.choices(kind);
+        let next = match all.iter().position(|c| c.selected) {
+            Some(n) if n + 1 < all.len() => Some(&all[n + 1]),
             Some(_) if kind == TrackKind::Subtitle => None,
-            _ => tracks.first().copied(),
+            _ => all.first(),
         };
-        let (id, name) = (next.map(|t| t.id), next.map_or("Subtitles off".into(), |t| t.label.clone()));
-        self.video.with(|p| p.select(kind, id));
+        let off = || (Pick::None, "Subtitles off".into());
+        let (pick, name) = match next {
+            Some(c) => (c.pick, c.label.clone()),
+            None if kind == TrackKind::Subtitle => off(),
+            None => return,
+        };
+        self.pick(kind, pick);
         self.say(name);
         self.show_controls(tx);
     }
@@ -363,6 +497,10 @@ impl Ui {
         }
         true
     }
+}
+
+fn languages(setting: &str) -> Vec<String> {
+    setting.split(',').map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
 }
 
 impl Ui {

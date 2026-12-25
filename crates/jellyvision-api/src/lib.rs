@@ -9,7 +9,7 @@ mod client;
 mod error;
 mod types;
 
-pub use client::{Client, Device, Download, ItemQuery, normalize_server_url};
+pub use client::{Client, Device, Download, ItemQuery, Streams, normalize_server_url};
 pub use error::ApiError;
 pub use reqwest::Url;
 pub use types::*;

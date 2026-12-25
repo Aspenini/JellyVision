@@ -3,7 +3,7 @@ use crate::icons::*;
 use crate::parts::Room;
 use crate::state::Ui;
 use crate::theme::font;
-use crate::watch::{Menu, Watching};
+use crate::watch::{Menu, Pick, Watching};
 use jellyvision_player::{Phase, TrackKind};
 use rune::{Color, Cursor, Drag, El, Icon, Phase as Press, SurfaceFit, Transition, Tx, col, el, icon, row, text};
 use std::f32::consts::PI;
@@ -44,7 +44,7 @@ pub(super) fn view(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
     if let Some(why) = &w.error {
         out = out.child(failure(room, why));
     } else if w.is_waiting() {
-        let what = if w.converting { "The server is converting this for playback" } else { "Loading" };
+        let what = if w.converting || w.switching { "The server is converting this for playback" } else { "Loading" };
         out = out.child(
             col()
                 .pin(Some(0.0), Some(0.0), None, None)
@@ -132,7 +132,7 @@ fn bottom(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
     let paused = w.status.paused || w.status.phase == Phase::Ended;
     let (time, duration) = (w.time(), w.duration());
     let inner = room.w - room.gutter * 2.0;
-    let tracks = |kind| w.status.tracks.iter().filter(|t| t.kind == kind).count();
+    let tracks = |kind| w.choices(kind).len();
     // In a narrow window the time moves up, and skipping is left to the bar.
     let compact = room.w < 760.0;
     let clock = || {
@@ -328,22 +328,21 @@ fn menu(w: &Watching, which: Menu, room: Room) -> El {
             .child(text(label).font(font::CARD).color(white(if on { 1.0 } else { 0.82 })).truncate())
     };
     let tracks = |kind: TrackKind| {
-        w.status.tracks.iter().filter(move |t| t.kind == kind).map(move |t| {
-            let id = t.id;
-            line(format!("track-{id}"), t.label.clone(), t.selected).on_press(move |s: &mut Ui| {
-                s.video.with(|p| p.select(kind, Some(id)));
-                s.close_menu();
-            })
+        w.choices(kind).into_iter().map(move |c| {
+            let key = match c.pick {
+                Pick::Server(stream) => format!("stream-{stream}"),
+                Pick::Player(track) => format!("track-{track}"),
+                Pick::None => "track-off".into(),
+            };
+            line(key, c.label, c.selected).on_press(move |s: &mut Ui| s.pick(kind, c.pick))
         })
     };
     let lines: Vec<El> = match which {
         Menu::Audio => tracks(TrackKind::Audio).collect(),
         Menu::Subtitles => {
-            let none = !w.status.tracks.iter().any(|t| t.kind == TrackKind::Subtitle && t.selected);
-            let off = line("track-off".into(), "Off".into(), none).on_press(|s: &mut Ui| {
-                s.video.with(|p| p.select(TrackKind::Subtitle, None));
-                s.close_menu();
-            });
+            let none = !w.choices(TrackKind::Subtitle).iter().any(|c| c.selected);
+            let off = line("track-off".into(), "Off".into(), none)
+                .on_press(|s: &mut Ui| s.pick(TrackKind::Subtitle, Pick::None));
             std::iter::once(off).chain(tracks(TrackKind::Subtitle)).collect()
         }
         Menu::Speed => SPEEDS

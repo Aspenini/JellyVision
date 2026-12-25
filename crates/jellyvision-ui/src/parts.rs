@@ -53,6 +53,13 @@ impl Room {
         (self.w * 0.105).clamp(118.0, 210.0)
     }
 
+    /// Columns, width and height of a grid of posters.
+    pub fn posters(self) -> (usize, f32, f32) {
+        let cols = (((self.content() + GAP) / (self.poster() + GAP)).floor() as usize).max(2);
+        let w = ((self.content() - GAP * (cols - 1) as f32) / cols as f32).floor();
+        (cols, w, (w * 1.5).round())
+    }
+
     pub fn wide(self) -> f32 {
         (self.w * 0.21).clamp(210.0, 400.0)
     }

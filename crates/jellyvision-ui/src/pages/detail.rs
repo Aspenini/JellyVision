@@ -2,10 +2,10 @@ use super::{back_button, scroller};
 use crate::art;
 use crate::format;
 use crate::icons::*;
-use crate::parts::{CAPTION, Room, Tile, button, choices, empty, facts, picture, round, scenery, shelf};
+use crate::parts::{CAPTION, GAP, Room, Tile, button, choices, empty, facts, picture, round, scenery, shelf};
 use crate::state::{Page, Ui, next_episode};
 use crate::theme::font;
-use jellyvision_core::{Detail, Item, ItemKind};
+use jellyvision_core::{Detail, Item, ItemKind, Network};
 use rune::{Cursor, El, Tx, col, el, row, text};
 
 pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
@@ -39,6 +39,9 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
 
     if !d.seasons.is_empty() {
         body = body.child(seasons(s, room, d));
+    }
+    if matches!(item.kind, ItemKind::BoxSet | ItemKind::Person) {
+        body = body.child(titles(s, room, d));
     }
     let cast: Vec<_> = item.people.iter().filter(|p| p.kind.as_deref() != Some("Writer")).take(20).collect();
     if !cast.is_empty() {
@@ -169,10 +172,10 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
     let (played, favorite) = (item.user_data.played, item.user_data.is_favorite);
     out = out.child(
         buttons
-            .child(
+            .children((item.kind != ItemKind::Person).then(|| {
                 round(s, "watched", &CHECK, if played { "Mark as unwatched" } else { "Mark as watched" }, played)
-                    .on_press(move |s: &mut Ui| s.toggle_played(&watched)),
-            )
+                    .on_press(move |s: &mut Ui| s.toggle_played(&watched))
+            }))
             .child(
                 round(
                     s,
@@ -197,6 +200,53 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
         })));
     }
     out
+}
+
+/// Everything in a collection, or by a person.
+fn titles(s: &Ui, room: Room, d: &Detail) -> El {
+    let person = d.item.kind == ItemKind::Person;
+    let out = col().w_full().mb(26.0);
+    let Some(titles) = &d.titles else {
+        // Still on their way, unless there is nobody to send them.
+        let message = "They haven't been stored on this computer, and the server can't be reached.";
+        let message = (s.network == Network::Offline).then(|| empty(s, "The titles can't be shown", message));
+        return out.children(message.map(|m| row().pl(room.left()).child(m)));
+    };
+    if titles.is_empty() {
+        let message = if person {
+            empty(s, "Nothing here yet", "None of the films or series on your server list this person.")
+        } else {
+            empty(s, "This collection is empty", "Add something to it on your server and it will show up here.")
+        };
+        return out.child(row().pl(room.left()).child(message));
+    }
+    fn of(s: &Ui, i: usize) -> Option<&Item> {
+        s.detail.as_ref()?.titles.as_ref()?.get(i)
+    }
+    let (cols, w, h) = room.posters();
+    let heading = if person { "Films and series" } else { "In this collection" };
+    out.gap(14.0).child(row().pl(room.left()).child(text(heading).font(font::HEADING).color(s.theme.text))).child(
+        col()
+            .key("titles")
+            .w_full()
+            .pl(room.left())
+            .pr(room.gutter)
+            .gap(GAP)
+            .virtual_grid(
+                titles.len(),
+                (w, h + CAPTION),
+                |s: &Ui, i| format!("title:{}", of(s, i).map(|x| x.id.as_str()).unwrap_or_default()).into(),
+                move |s: &Ui, i| {
+                    let Some(x) = of(s, i) else { return el() };
+                    let id = x.id.clone();
+                    Tile::poster(s, x, w)
+                        .build(s, w, h)
+                        .on_press(move |s: &mut Ui, tx: &mut Tx| s.open(Page::Detail(id.clone()), tx))
+                },
+            )
+            .virtual_grid_cols(cols)
+            .virtual_overscan(0.75, 1.0),
+    )
 }
 
 fn seasons(s: &Ui, room: Room, d: &Detail) -> El {

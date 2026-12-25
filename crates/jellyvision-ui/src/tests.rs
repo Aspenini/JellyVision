@@ -32,6 +32,9 @@ impl Fake {
     fn set(&self, change: impl FnOnce(&mut Status)) {
         change(&mut self.0.lock().unwrap().1);
     }
+    fn did_last(&self, n: usize) -> Vec<String> {
+        self.0.lock().unwrap().0.iter().rev().take(n).cloned().collect()
+    }
     fn last(&self) -> String {
         self.0.lock().unwrap().0.last().cloned().unwrap_or_default()
     }
@@ -40,12 +43,22 @@ impl Fake {
 impl Player for Fake {
     fn load(&mut self, media: &Media) {
         self.did(format!("load at {:.0}", media.start));
-        let track = |id, kind, label: &str, selected| Track { id, kind, label: label.into(), selected };
-        let tracks = vec![
-            track(1, TrackKind::Audio, "English", true),
-            track(2, TrackKind::Audio, "German", false),
-            track(1, TrackKind::Subtitle, "English", false),
-        ];
+        let track = |id, kind, label: &str, selected| Track { id, kind, label: label.into(), selected, file: None };
+        // The original brings its own tracks; a converted video has one sound and files beside it.
+        let tracks = if media.subtitles.is_empty() {
+            vec![
+                track(1, TrackKind::Audio, "English", true),
+                track(2, TrackKind::Audio, "German", false),
+                track(1, TrackKind::Subtitle, "English", false),
+            ]
+        } else {
+            let files = media.subtitles.iter().zip(1..);
+            let files = files.map(|(s, id)| Track {
+                file: Some(s.url.clone()),
+                ..track(id, TrackKind::Subtitle, &s.title, s.selected)
+            });
+            std::iter::once(track(1, TrackKind::Audio, "AAC", true)).chain(files).collect()
+        };
         self.set(|s| {
             *s = Status {
                 phase: Phase::Playing,
@@ -80,6 +93,13 @@ impl Player for Fake {
     }
     fn select(&mut self, kind: TrackKind, track: Option<i64>) {
         self.did(format!("select {kind:?} {track:?}"));
+        self.set(|s| {
+            let mut tracks = s.tracks.to_vec();
+            for t in tracks.iter_mut().filter(|t| t.kind == kind) {
+                t.selected = Some(t.id) == track;
+            }
+            s.tracks = tracks.into();
+        });
     }
     fn set_output_size(&mut self, _: u32, _: u32) {}
     fn status(&self) -> Status {
@@ -294,10 +314,10 @@ fn search_finds_while_typing_and_the_heart_sticks() {
     t.until("the field", |t| t.focus() == "search-field");
     t.type_text("silent harb");
     t.until("the film", |t| {
-        t.rt.state.results.as_ref().is_some_and(|(q, i)| q == "silent harb" && i[0].name == "Silent Harbour")
+        t.rt.state.results.as_ref().is_some_and(|r| r.query == "silent harb" && r.items[0].name == "Silent Harbour")
     });
     t.pass(0.2);
-    let hit = format!("result:{}", t.rt.state.results.as_ref().unwrap().1[0].id);
+    let hit = format!("result:{}", t.rt.state.results.as_ref().unwrap().items[0].id);
     t.click(&hit);
     t.until("its page", |t| t.has("favorite"));
     let id = hit.trim_start_matches("result:").to_owned();
@@ -375,6 +395,84 @@ fn a_file_that_will_not_play_is_converted_before_giving_up() {
     t.until("the reason", |t| t.says("no decoder") && t.has("retry"));
     t.click("player-back");
     assert!(t.rt.state.watching.is_none());
+}
+
+#[test]
+fn a_converted_video_changes_its_sound_and_subtitles_where_it_is() {
+    let mut t = Test::home();
+    t.play_next_up();
+    t.player.set(|s| s.phase = Phase::Failed("no decoder".into()));
+    let playing = |t: &Test| t.rt.state.watching.as_ref().is_some_and(|w| w.converting && !w.is_waiting());
+    t.until("the converted video", playing);
+    t.player.set(|s| s.time = 600.0);
+    t.pass(0.1);
+
+    // Subtitles that come as files are the player's to show.
+    t.press(Key::Text("s".into()));
+    assert_eq!(t.player.last(), "select Subtitle Some(1)");
+    t.press(Key::Text("s".into()));
+    assert_eq!(t.player.last(), "select Subtitle Some(2)");
+
+    // Another sound needs another video, which goes on in the same place with the same subtitles.
+    t.press(Key::Text(" ".into()));
+    t.click("player-audio");
+    assert!(t.says("German - Dolby Digital 5.1"));
+    t.click("stream-2");
+    t.until("the German sound", |t| playing(t) && t.player.did_last(3).contains(&"load at 600".into()));
+    assert_eq!(t.player.last(), "paused true", "it was paused before");
+    let chosen = |t: &Test, kind| {
+        let choices = t.rt.state.watching.as_ref().unwrap().choices(kind);
+        choices.into_iter().find(|c| c.selected).map(|c| c.label)
+    };
+    assert_eq!(chosen(&t, TrackKind::Audio).unwrap(), "German - Dolby Digital 5.1");
+    assert_eq!(chosen(&t, TrackKind::Subtitle).unwrap(), "German - SUBRIP");
+    t.until("the end of the old one", |t| t.server.count("DELETE /Videos/ActiveEncodings") == 1);
+
+    // So do subtitles only the server can draw, and getting rid of them again.
+    t.click("player-subtitles");
+    t.click("stream-5");
+    t.until("French subtitles", |t| playing(t) && chosen(t, TrackKind::Subtitle).as_deref() == Some("French - DVDSUB"));
+    assert_eq!(chosen(&t, TrackKind::Audio).unwrap(), "German - Dolby Digital 5.1");
+    t.click("player-subtitles");
+    t.click("track-off");
+    t.until("no subtitles", |t| playing(t) && chosen(t, TrackKind::Subtitle).is_none());
+
+    // A server that is gone leaves what is playing alone.
+    t.server.set_online(false);
+    t.click("player-audio");
+    t.click("stream-1");
+    t.until("word of it", |t| playing(t) && t.rt.state.notice.is_some());
+    assert!(t.rt.state.watching.as_ref().unwrap().error.is_none());
+    assert_eq!(chosen(&t, TrackKind::Audio).unwrap(), "German - Dolby Digital 5.1");
+    assert_eq!(t.server.posted("/Sessions/Playing").len(), 2, "the original and the converted one, no more");
+}
+
+#[test]
+fn a_collection_and_a_person_lead_to_their_titles() {
+    let mut t = Test::home();
+    t.click("rail-page-library-library-collections");
+    t.until("the collections", |t| t.has("collection0"));
+    t.pass(0.2);
+    t.click("collection0");
+    t.until("its titles", |t| t.has("title:movie00031") && t.has("title:series002"));
+    assert!(t.says("In this collection"));
+    // A remote gets to them, without a play button to start from.
+    assert_eq!(t.focus(), "favorite");
+    t.press(Key::Down);
+    assert!(t.focus().starts_with("title:"), "{}", t.focus());
+    t.press(Key::Enter);
+    t.until("one of them", |t| t.has("play") && *t.rt.state.page() != Page::Detail("collection0".into()));
+    t.press(Key::Escape);
+    t.until("the collection again", |t| t.has("title:movie00031") && t.focus().starts_with("title:"));
+
+    t.press(Key::Text("/".into()));
+    t.until("the field", |t| t.focus() == "search-field");
+    t.type_text("okafor");
+    t.until("the person", |t| t.has("result:person1"));
+    t.pass(0.2);
+    t.click("result:person1");
+    t.until("their films", |t| t.says("Films and series") && t.has("title:movie00000"));
+    assert!(!t.has("watched") && t.has("favorite"), "a person can't be watched");
 }
 
 #[test]

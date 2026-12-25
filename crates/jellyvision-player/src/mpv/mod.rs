@@ -10,7 +10,7 @@ mod gpu_windows;
 mod render;
 mod software;
 
-use crate::{FrameSink, Media, Notify, Options, Phase, Player, PlayerError, Status, Track, TrackKind};
+use crate::{FrameSink, Media, Notify, Options, Phase, Player, PlayerError, Status, SubtitleFile, Track, TrackKind};
 use ffi::{Api, end_reason, event, format};
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,7 +65,7 @@ impl Drop for Core {
 struct Shared {
     status: Mutex<Status>,
     /// What to do once the file is open: subtitle files to add.
-    subtitles: Mutex<Vec<(String, String, String)>>,
+    subtitles: Mutex<Vec<SubtitleFile>>,
     quit: AtomicBool,
     notify: Notify,
 }
@@ -177,7 +177,9 @@ impl Player for MpvPlayer {
         *lock(&self.shared.subtitles) = media.subtitles.clone();
         self.change(|s| {
             // The volume is the user's, not the video's.
-            *s = Status { phase: Phase::Loading, volume: s.volume, muted: s.muted, ..Status::default() };
+            // It starts where it was told to, so that is where it is while the network answers.
+            let (time, volume, muted) = (media.start.max(0.0), s.volume, s.muted);
+            *s = Status { phase: Phase::Loading, time, volume, muted, ..Status::default() };
         });
         let core = &self.core;
         core.set("start", &format!("{:.3}", media.start.max(0.0)));
@@ -279,8 +281,9 @@ fn event_loop(core: &Core, shared: &Shared) {
         let changed = match e.id {
             event::START_FILE => set_phase(shared, Phase::Loading),
             event::FILE_LOADED => {
-                for (url, title, language) in lock(&shared.subtitles).drain(..) {
-                    core.command(&["sub-add", &url, "auto", &title, &language]);
+                for s in lock(&shared.subtitles).drain(..) {
+                    let show = if s.selected { "select" } else { "auto" };
+                    core.command(&["sub-add", &s.url, show, &s.title, &s.language]);
                 }
                 set_phase(shared, Phase::Playing)
             }
@@ -391,6 +394,8 @@ fn tracks(json: &str) -> Arc<[Track]> {
         channels: Option<i64>,
         #[serde(default)]
         selected: bool,
+        #[serde(rename = "external-filename")]
+        file: Option<String>,
     }
     let raw: Vec<Raw> = serde_json::from_str(json).unwrap_or_default();
     raw.into_iter()
@@ -400,8 +405,13 @@ fn tracks(json: &str) -> Arc<[Track]> {
                 "sub" => TrackKind::Subtitle,
                 _ => return None,
             };
+            let title = t.title.filter(|t| !t.is_empty());
+            if let (Some(title), Some(_)) = (&title, &t.file) {
+                // The server's title already says all there is to say.
+                return Some(Track { id: t.id, kind, label: title.clone(), selected: t.selected, file: t.file });
+            }
             let mut parts: Vec<String> = Vec::new();
-            parts.extend(t.title.filter(|t| !t.is_empty()));
+            parts.extend(title);
             parts.extend(t.lang.map(|l| l.to_uppercase()).filter(|l| !parts.iter().any(|p| p.eq_ignore_ascii_case(l))));
             parts.extend(t.codec.map(|c| c.to_uppercase()));
             parts.extend(t.channels.and_then(|c| match c {
@@ -412,7 +422,7 @@ fn tracks(json: &str) -> Arc<[Track]> {
                 _ => None,
             }));
             let label = if parts.is_empty() { format!("Track {}", t.id) } else { parts.join(" · ") };
-            Some(Track { id: t.id, kind, label, selected: t.selected })
+            Some(Track { id: t.id, kind, label, selected: t.selected, file: t.file })
         })
         .collect()
 }
@@ -431,6 +441,10 @@ mod tests {
         let labels: Vec<_> = list.iter().map(|t| (t.label.as_str(), t.selected)).collect();
         assert_eq!(labels, [("ENG · EAC3 · 5.1", true), ("Signs · GER · ASS", false), ("Track 2", false)]);
         assert!(tracks("not json").is_empty());
+        let file =
+            r#"[{"id":3,"type":"sub","title":"English - SRT","lang":"eng","codec":"subrip","external-filename":"u"}]"#;
+        let file = &tracks(file)[0];
+        assert_eq!((&*file.label, file.file.as_deref()), ("English - SRT", Some("u")));
     }
 
     #[test]

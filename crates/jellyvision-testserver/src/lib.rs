@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 pub const TOKEN: &str = "test-token";
 const MOVIES: &str = "library-movies";
 const SHOWS: &str = "library-shows";
+const COLLECTIONS: &str = "library-collections";
 const TICKS: i64 = 10_000_000;
 
 pub struct Server {
@@ -30,6 +31,7 @@ struct State {
     /// Rejects the token, as after "sign out everywhere".
     revoked: AtomicBool,
     quick_connect_polls: AtomicUsize,
+    sessions: AtomicUsize,
     /// Method and path of every request, without the query.
     log: Mutex<Vec<String>>,
     bodies: Mutex<Vec<(String, Value)>>,
@@ -61,6 +63,7 @@ impl Server {
             online: AtomicBool::new(true),
             revoked: AtomicBool::new(false),
             quick_connect_polls: AtomicUsize::new(0),
+            sessions: AtomicUsize::new(0),
             log: Mutex::default(),
             bodies: Mutex::default(),
             items: Mutex::new(items),
@@ -146,9 +149,6 @@ fn serve(mut stream: TcpStream, state: &State) -> std::io::Result<()> {
         body: serde_json::from_slice(&body).unwrap_or(Value::Null),
     };
     state.log.lock().unwrap().push(format!("{} {}", request.method, request.path));
-    if !request.body.is_null() {
-        state.bodies.lock().unwrap().push((request.path.clone(), request.body.clone()));
-    }
 
     let known = request.headers.get("authorization").is_some_and(|a| a.contains(TOKEN));
     let open = ["/System/Info/Public", "/QuickConnect/", "/Users/Authenticate"];
@@ -158,7 +158,12 @@ fn serve(mut stream: TcpStream, state: &State) -> std::io::Result<()> {
     if !allowed || wrong {
         return reply(&mut stream, "401 Unauthorized", "text/plain", b"");
     }
-    if request.path.starts_with("/Videos/") {
+    if request.path.contains("/Subtitles/") {
+        let words = b"1\n00:00:00,000 --> 02:00:00,000\nThe sea keeps its own time.\n";
+        return reply(&mut stream, "200 OK", "text/plain", words);
+    }
+    // A converted video is the same one, under the address real servers use for them.
+    if request.method == "GET" && request.path.to_lowercase().starts_with("/videos/") {
         let id = request.path.split('/').nth(2).unwrap_or_default();
         let ticks =
             state.pick(|i| i["Id"] == id).first().and_then(|i| i["RunTimeTicks"].as_i64()).unwrap_or(600 * TICKS);
@@ -169,7 +174,12 @@ fn serve(mut stream: TcpStream, state: &State) -> std::io::Result<()> {
         let part = |n| request.path.split('/').nth(n).unwrap_or_default();
         return reply(&mut stream, "200 OK", "image/png", &paint::picture(part(2), part(4), width));
     }
-    match state.answer(&request) {
+    let answer = state.answer(&request);
+    // Only now, so that whoever sees it here can count on its effects.
+    if !request.body.is_null() {
+        state.bodies.lock().unwrap().push((request.path.clone(), request.body.clone()));
+    }
+    match answer {
         Some(Value::Null) => reply(&mut stream, "204 No Content", "application/json", b""),
         Some(answer) => reply(&mut stream, "200 OK", "application/json", answer.to_string().as_bytes()),
         None => reply(&mut stream, "404 Not Found", "text/plain", b""),
@@ -232,8 +242,11 @@ impl State {
             ("GET", ["UserViews"]) => page(vec![
                 json!({ "Id": MOVIES, "Name": "Films", "Type": "CollectionFolder", "CollectionType": "movies" }),
                 json!({ "Id": SHOWS, "Name": "Series", "Type": "CollectionFolder", "CollectionType": "tvshows" }),
+                json!({ "Id": COLLECTIONS, "Name": "Collections", "Type": "CollectionFolder", "CollectionType": "boxsets" }),
             ]),
             ("GET", ["Items"]) => self.query(r),
+            ("GET", ["Persons"]) => page(self.pick(|i| i["Type"] == "Person" && named(i, r))),
+            ("DELETE", ["Videos", "ActiveEncodings"]) => Value::Null,
             ("GET", ["Items", "Latest"]) => {
                 let kind = if r.query.get("parentId").is_some_and(|p| p == MOVIES) { "Movie" } else { "Series" };
                 json!(self.pick(|i| i["Type"] == kind).into_iter().skip(5).take(20).collect::<Vec<_>>())
@@ -243,11 +256,15 @@ impl State {
                 page(self.pick(|i| i["Type"] == "Movie").into_iter().skip(40).take(12).collect())
             }
             ("POST", ["Items", id, "PlaybackInfo"]) => {
-                let direct = r.body["EnableDirectPlay"] == true;
                 let mut source = self.pick(|i| i["Id"] == *id).pop()?["MediaSources"][0].clone();
+                let session = format!("session{}", self.sessions.fetch_add(1, Ordering::SeqCst) + 1);
+                let fits = source["Bitrate"].as_i64() <= r.body["MaxStreamingBitrate"].as_i64();
+                let direct = r.body["EnableDirectPlay"] == true && fits;
                 source["SupportsDirectPlay"] = json!(direct);
-                source["TranscodingUrl"] = json!(format!("/videos/{id}/master.m3u8?PlaySessionId=session1"));
-                json!({ "MediaSources": [source], "PlaySessionId": "session1" })
+                if !direct {
+                    convert(&mut source, id, &session, &r.body);
+                }
+                json!({ "MediaSources": [source], "PlaySessionId": session })
             }
             ("GET", ["UserItems", "Resume"]) => page(self.pick(|i| i["UserData"]["PlaybackPositionTicks"] != 0)),
             ("GET", ["Shows", "NextUp"]) => page(
@@ -310,12 +327,49 @@ impl State {
         if r.query.contains_key("minDateLastSaved") || r.query.contains_key("minDateLastSavedForUser") {
             return page(Vec::new());
         }
+        let parent = r.query.get("parentId").map_or("", String::as_str);
+        if let Some(collection) = self.pick(|i| i["Type"] == "BoxSet" && i["Id"] == parent).pop() {
+            let ids = collection["Contains"].as_array().cloned().unwrap_or_default();
+            return page(ids.iter().filter_map(|id| self.pick(|i| i["Id"] == *id).pop()).collect());
+        }
         let kinds = r.query.get("includeItemTypes").cloned().unwrap_or_default();
-        let all = self.pick(|i| kinds.split(',').any(|k| i["Type"] == k));
+        let person = r.query.get("personIds");
+        let all = self.pick(|i| {
+            kinds.split(',').any(|k| i["Type"] == k)
+                && named(i, r)
+                && person.is_none_or(|p| i["People"].as_array().is_some_and(|all| all.iter().any(|x| x["Id"] == *p)))
+        });
         let total = all.len();
-        let items: Vec<_> = all.into_iter().skip(number("startIndex")).take(number("limit")).collect();
+        let limit = if r.query.contains_key("limit") { number("limit") } else { usize::MAX };
+        let items: Vec<_> = all.into_iter().skip(number("startIndex")).take(limit).collect();
         json!({ "Items": items, "TotalRecordCount": total })
     }
+}
+
+/// Whether the item's name has what was searched for in it, if anything was.
+fn named(item: &Value, r: &Request) -> bool {
+    r.query.get("searchTerm").is_none_or(|t| text(&item["Name"]).to_lowercase().contains(&t.to_lowercase()))
+}
+
+/// Has a source converted, by the rules of a real server: one sound track, and no subtitles in
+/// the video. The profile says which kinds the player fetches as files; others are drawn in.
+fn convert(source: &mut Value, id: &str, session: &str, body: &Value) {
+    // Numbers only count for the source they were meant for.
+    let ours = body["MediaSourceId"] == source["Id"];
+    let asked = |name: &str| body[name].as_i64().filter(|_| ours);
+    let audio = asked("AudioStreamIndex").unwrap_or(1);
+    let subtitle = asked("SubtitleStreamIndex").filter(|n| *n >= 0);
+    let mut url = format!("/videos/{id}/master.m3u8?AudioStreamIndex={audio}&PlaySessionId={session}");
+    let profiles = body["DeviceProfile"]["SubtitleProfiles"].as_array().cloned().unwrap_or_default();
+    for s in source["MediaStreams"].as_array_mut().into_iter().flatten().filter(|s| s["Type"] == "Subtitle") {
+        let (codec, index) = (s["Codec"].clone(), s["Index"].clone());
+        if profiles.iter().any(|p| p["Method"] == "External" && p["Format"] == codec) {
+            s["DeliveryUrl"] = json!(format!("/Videos/{id}/{id}/Subtitles/{index}/0/Stream.{}", text(&codec)));
+        } else if subtitle == index.as_i64() {
+            url += &format!("&SubtitleStreamIndex={index}&SubtitleMethod=Encode");
+        }
+    }
+    source["TranscodingUrl"] = json!(url);
 }
 
 /// The same films every time, so tests and renders can be compared.
@@ -384,7 +438,10 @@ fn catalogue(movies: usize) -> Vec<Value> {
             "MediaStreams": [
                 { "Type": "Video", "Index": 0, "Codec": "hevc", "Width": 3840, "Height": 2160, "VideoRangeType": "HDR10", "DisplayTitle": "4K HEVC HDR10" },
                 { "Type": "Audio", "Index": 1, "Codec": "eac3", "Channels": 6, "Language": "eng", "DisplayTitle": "English - Dolby Digital+ 5.1", "IsDefault": true },
-                { "Type": "Subtitle", "Index": 2, "Codec": "subrip", "Language": "eng", "DisplayTitle": "English - SUBRIP" }
+                { "Type": "Audio", "Index": 2, "Codec": "ac3", "Channels": 6, "Language": "ger", "DisplayTitle": "German - Dolby Digital 5.1" },
+                { "Type": "Subtitle", "Index": 3, "Codec": "subrip", "Language": "eng", "DisplayTitle": "English - SUBRIP" },
+                { "Type": "Subtitle", "Index": 4, "Codec": "subrip", "Language": "ger", "DisplayTitle": "German - SUBRIP" },
+                { "Type": "Subtitle", "Index": 5, "Codec": "dvdsub", "Language": "fre", "DisplayTitle": "French - DVDSUB" }
             ]
         }])
     };
@@ -438,6 +495,23 @@ fn catalogue(movies: usize) -> Vec<Value> {
                 all.push(with(common(&id, &title, episode + s), extra));
             }
         }
+    }
+    // The first two are neighbours in no list, and one holds a series as well.
+    let films = |n: &[usize]| n.iter().filter(|n| **n < movies).map(|n| format!("movie{n:05}")).collect::<Vec<_>>();
+    let mixed = films(&[31, 4, 12]).into_iter().chain(["series002".to_owned()]).collect();
+    for (n, (name, contains)) in
+        [("The Lighthouse Collection", mixed), ("Long Winters", films(&[7, 57, 107, 157])), ("Unsorted", vec![])]
+            .into_iter()
+            .enumerate()
+    {
+        let mut item = common(&format!("collection{n}"), name, n + 11);
+        item["People"] = json!([]);
+        all.push(with(item, json!({ "Type": "BoxSet", "ChildCount": contains.len(), "Contains": contains })));
+    }
+    for p in &people {
+        all.push(json!({
+            "Id": p["Id"], "Name": p["Name"], "Type": "Person", "ImageTags": { "Primary": "p" }, "Overview": PLOT,
+        }));
     }
     all
 }

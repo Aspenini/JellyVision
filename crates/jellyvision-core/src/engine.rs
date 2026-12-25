@@ -3,10 +3,11 @@ use crate::relay::{Address, Relay};
 use crate::{Account, Config, Dirs, Quality, SecretStore};
 use bytes::Bytes;
 use jellyvision_api::{
-    ApiError, AuthResult, Client, Device, ImageRef, Item, ItemKind, MediaSegment, PlayMethod, PlaybackReport, UserData,
-    normalize_server_url, seconds_to_ticks,
+    ApiError, AuthResult, Client, Device, ImageRef, Item, ItemKind, MediaSegment, MediaSource, MediaStream, PlayMethod,
+    PlaybackReport, Streams, UserData, normalize_server_url, seconds_to_ticks,
 };
 use jellyvision_cache::{Artwork, CacheError, Card, Filter, PendingMark, Sort, Store, sync};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
@@ -16,6 +17,8 @@ use tokio::task::{JoinHandle, JoinSet};
 /// Pictures downloaded at once. More only makes each one slower.
 const DOWNLOADS: usize = 6;
 const ROW: usize = 24;
+/// How long typing has to rest before the server is asked to search too.
+const PAUSE: Duration = Duration::from_millis(250);
 /// How often a library is checked for changes while the app stays open.
 const RESYNC: Duration = Duration::from_secs(15 * 60);
 
@@ -50,8 +53,11 @@ pub enum Command {
         quality: Quality,
         from_start: bool,
         transcode: bool,
+        want: Want,
     },
     Report(Tick),
+    /// Another version of the same video took over from this one, which the server can drop.
+    Replaced(Arc<Playback>),
     /// Tries the server again now instead of at the next retry.
     Refresh,
     SaveConfig(Box<Config>),
@@ -67,6 +73,20 @@ impl std::fmt::Debug for Password {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Password(..)")
     }
+}
+
+/// What to hear and read. A player with the whole file in hand finds it there by itself; a
+/// converted video only has what was asked for.
+#[derive(Clone, Debug, Default)]
+pub struct Want {
+    /// Best first, as ISO 639 codes. None leaves it to the server and the file.
+    pub audio_languages: Vec<String>,
+    pub subtitle_languages: Vec<String>,
+    pub show_subtitles: bool,
+    /// Picked while watching, by the stream's number in the file. Goes before the languages.
+    pub audio: Option<i32>,
+    /// `Some(None)` when they were turned off.
+    pub subtitle: Option<Option<i32>>,
 }
 
 /// Where playback is, for the server's sake.
@@ -125,6 +145,29 @@ pub struct Detail {
     pub seasons: Vec<Item>,
     pub episodes: Vec<Item>,
     pub similar: Vec<Item>,
+    /// What is in a collection, or what a person had a part in. `None` until that is known.
+    pub titles: Option<Vec<Item>>,
+}
+
+/// A subtitle file beside the video.
+#[derive(Clone)]
+pub struct Subtitle {
+    /// Its number among the streams of the original file.
+    pub stream: i32,
+    /// On this computer: see `relay`.
+    pub url: String,
+    pub title: String,
+    pub language: String,
+    /// Shows from the start.
+    pub selected: bool,
+}
+
+/// A stream only the server can put into the video.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub stream: i32,
+    pub title: String,
+    pub selected: bool,
 }
 
 /// Everything a player needs to start.
@@ -134,8 +177,12 @@ pub struct Playback {
     /// On this computer: see `relay`.
     pub url: String,
     pub start: f64,
-    /// Address, title and language of subtitles that aren't inside the video.
-    pub subtitles: Vec<(String, String, String)>,
+    /// Subtitles that aren't inside the video.
+    pub subtitles: Vec<Subtitle>,
+    /// The sound tracks of the original, while the server converts it: the video itself has one.
+    pub audio: Vec<Offer>,
+    /// Subtitles made of pictures, which a converted video can only have drawn into it.
+    pub drawn: Vec<Offer>,
     pub segments: Vec<MediaSegment>,
     pub method: PlayMethod,
     /// The episode after this one.
@@ -176,6 +223,8 @@ pub enum Event {
     SearchResults {
         query: String,
         items: Vec<Item>,
+        /// The server hasn't answered yet, so there may be more.
+        searching: bool,
     },
     Art {
         image: ImageRef,
@@ -630,8 +679,8 @@ impl Session {
             Command::SetPlayed(id, on) => {
                 drop(tokio::spawn(async move { shared.mark(id, PendingMark::Played, on).await }))
             }
-            Command::Play { item, quality, from_start, transcode } => self.play.run(async move {
-                match shared.playback(&item, quality, from_start, transcode).await {
+            Command::Play { item, quality, from_start, transcode, want } => self.play.run(async move {
+                match shared.playback(&item, quality, from_start, transcode, &want).await {
                     Ok(playback) => shared.out.send(Event::Playable(Arc::new(playback))),
                     Err(e) => {
                         shared.note(&e);
@@ -639,6 +688,14 @@ impl Session {
                     }
                 }
             }),
+            // A server that never hears of it stops by itself after a while.
+            Command::Replaced(old) => {
+                drop(tokio::spawn(async move {
+                    if let Some(session) = old.session.as_deref().filter(|_| old.method == PlayMethod::Transcode) {
+                        let _ = shared.client.stop_converting(session).await;
+                    }
+                }));
+            }
             // Only fails if the task sending them panicked, and then there is nothing left to do.
             Command::Report(tick) => drop(self.reports.send(Due::Tick(tick))),
             Command::Flush(done) => drop(self.reports.send(Due::Flush(done))),
@@ -800,16 +857,31 @@ impl Shared {
             }
         };
         self.out.network(Network::Online);
-        let series = series_of(&item);
+        let (series, kind) = (series_of(&item), item.kind);
         self.db(move |s| s.put(&[item], None)).await;
-        let (similar, children) = tokio::join!(self.client.similar(&id, 16), async {
+        let similar = async {
+            match kind {
+                ItemKind::Person => None,
+                _ => Some(self.client.similar(&id, 16).await),
+            }
+        };
+        let titles = async {
+            match kind {
+                ItemKind::BoxSet => Some(self.client.collection(&id).await),
+                ItemKind::Person => Some(self.client.titles_with(&id).await),
+                _ => None,
+            }
+        };
+        let (similar, titles, children) = tokio::join!(similar, titles, async {
             match &series {
                 Some(s) => Some(tokio::join!(self.client.seasons(s), self.client.episodes(s))),
                 None => None,
             }
         });
-        if let Some(items) = self.heard(similar) {
-            self.put_list(format!("similar/{id}"), items).await;
+        for (list, items) in [("similar", similar), ("titles", titles)] {
+            if let Some(items) = items.and_then(|i| self.heard(i)) {
+                self.put_list(format!("{list}/{id}"), items).await;
+            }
         }
         if let (Some(series), Some((seasons, episodes))) = (series, children) {
             for (kind, items) in [(ItemKind::Season, seasons), (ItemKind::Episode, episodes)] {
@@ -838,6 +910,7 @@ impl Shared {
                 seasons: children(ItemKind::Season)?,
                 episodes: children(ItemKind::Episode)?,
                 similar: s.list(&format!("similar/{id}"))?.unwrap_or_default(),
+                titles: s.list(&format!("titles/{id}"))?,
                 item,
             }))
         })
@@ -845,11 +918,25 @@ impl Shared {
         .flatten()
     }
 
+    /// What is stored here shows at once. The server then adds what isn't: people, and the
+    /// episodes of series nobody has opened yet.
     async fn search(&self, query: String) {
         let text = query.clone();
-        if let Some(items) = self.db(move |s| s.search(&text, 120)).await {
-            self.out.send(Event::SearchResults { query, items });
+        let mut items = self.db(move |s| s.search(&text, 120)).await.unwrap_or_default();
+        self.out.send(Event::SearchResults { query: query.clone(), items: items.clone(), searching: true });
+        // The next letter cancels this, so the server only hears of pauses.
+        tokio::time::sleep(PAUSE).await;
+        let (titles, episodes, people) = tokio::join!(
+            self.client.search(&query, "Movie,Series,BoxSet,Video,MusicVideo", 60),
+            self.client.search(&query, "Episode", 40),
+            self.client.search_people(&query, 20),
+        );
+        // Added at the end, so nothing moves from under the user's finger.
+        let mut known: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
+        for found in [titles, episodes, people] {
+            items.extend(self.heard(found).into_iter().flatten().filter(|i| known.insert(i.id.clone())));
         }
+        self.out.send(Event::SearchResults { query, items, searching: false });
     }
 
     // ---- Marks ----
@@ -914,37 +1001,68 @@ impl Shared {
         quality: Quality,
         from_start: bool,
         transcode: bool,
+        want: &Want,
     ) -> Result<Playback, CacheError> {
         let (item, info, segments) = tokio::join!(
             self.client.item(id),
-            self.client.playback_info(id, quality.max_bitrate(), !transcode),
+            self.client.playback_info(id, quality.max_bitrate(), !transcode, None),
             // Only there from Jellyfin 10.10 on, and only a convenience.
             self.client.segments(id),
         );
-        let (item, info) = (item?, info?);
+        let (item, mut info) = (item?, info?);
         self.out.network(Network::Online);
-        let source = info
+        let mut source = info
             .media_sources
             .iter()
             .find(|s| s.supports_direct_play && !transcode)
             .or(info.media_sources.first())
+            .cloned()
             .ok_or(ApiError::Status(404))?;
+        let converted = source.transcoding_url.is_some() && (transcode || !source.supports_direct_play);
+        let (mut audio, mut subtitle) = (None, None);
+        if converted {
+            // Now that the streams are known, ask again for the right ones.
+            audio = choose_audio(&source, want);
+            subtitle = choose_subtitle(&source, want);
+            let streams = Streams { source: &source.id, audio, subtitle };
+            info = self.client.playback_info(id, quality.max_bitrate(), false, Some(&streams)).await?;
+            let same = info.media_sources.iter().position(|s| s.id == source.id).unwrap_or(0);
+            source = info.media_sources.get(same).cloned().ok_or(ApiError::Status(404))?;
+        }
         let (url, method) = match &source.transcoding_url {
-            Some(url) if transcode || !source.supports_direct_play => {
-                (self.client.resolve(url)?, PlayMethod::Transcode)
-            }
-            _ => (self.client.direct_url(id, source, info.play_session_id.as_deref())?, PlayMethod::DirectPlay),
+            Some(url) if converted => (self.client.resolve(url)?, PlayMethod::Transcode),
+            _ => (self.client.direct_url(id, &source, info.play_session_id.as_deref())?, PlayMethod::DirectPlay),
         };
-        let subtitles = source
-            .media_streams
-            .iter()
-            .filter(|s| s.kind == "Subtitle" && s.is_external)
+        let of = |kind: &'static str| source.media_streams.iter().filter(move |s| s.kind == kind);
+        // Playing the original, the player finds those inside it by itself. Converting leaves them
+        // all out, and the server hands them over as files, or draws them into the picture.
+        let file = |s: &&MediaStream| s.delivery_url.is_some() && (converted || s.is_external);
+        let subtitles = of("Subtitle")
+            .filter(file)
             .filter_map(|s| {
                 let url = self.client.resolve(s.delivery_url.as_deref()?).ok()?;
-                let title = s.display_title.clone().unwrap_or_else(|| "External".into());
-                Some((self.relay.of(&url), title, s.language.clone().unwrap_or_default()))
+                Some(Subtitle {
+                    stream: s.index,
+                    url: self.relay.of(&url),
+                    title: title_of(s),
+                    language: s.language.clone().unwrap_or_default(),
+                    selected: subtitle == Some(s.index),
+                })
             })
             .collect();
+        let offer = |s: &MediaStream, chosen: Option<i32>| Offer {
+            stream: s.index,
+            title: title_of(s),
+            selected: chosen == Some(s.index),
+        };
+        let (audio, drawn) = if converted {
+            (
+                of("Audio").map(|s| offer(s, audio)).collect(),
+                of("Subtitle").filter(|s| s.delivery_url.is_none()).map(|s| offer(s, subtitle)).collect(),
+            )
+        } else {
+            Default::default()
+        };
         let next = match (&item.series_id, item.kind) {
             (Some(series), ItemKind::Episode) => self.next_episode(series, id).await,
             _ => None,
@@ -954,6 +1072,8 @@ impl Shared {
             url: self.relay.of(&url),
             start: if from_start { 0.0 } else { position },
             subtitles,
+            audio,
+            drawn,
             segments: segments.unwrap_or_default(),
             method,
             next,
@@ -1116,6 +1236,41 @@ impl Drop for Session {
 
 fn shows_latest(view: &Item) -> bool {
     matches!(view.collection_type.as_deref(), Some("movies" | "tvshows" | "homevideos" | "musicvideos") | None)
+}
+
+fn title_of(s: &MediaStream) -> String {
+    s.display_title.clone().or_else(|| s.language.clone()).unwrap_or_else(|| format!("Track {}", s.index))
+}
+
+/// The first language of `languages` that any of `streams` is in.
+fn in_language<'a>(streams: &[&'a MediaStream], languages: &[String]) -> Option<&'a MediaStream> {
+    languages.iter().find_map(|l| {
+        let mut spoken =
+            streams.iter().copied().filter(|s| s.language.as_ref().is_some_and(|x| x.eq_ignore_ascii_case(l)));
+        // Forced ones only translate the odd sign, and there is usually a full set beside them.
+        let first = spoken.next()?;
+        Some(if first.is_forced { spoken.find(|s| !s.is_forced).unwrap_or(first) } else { first })
+    })
+}
+
+/// The sound for a converted video, chosen as the player would from the whole file.
+fn choose_audio(source: &MediaSource, want: &Want) -> Option<i32> {
+    let all: Vec<_> = source.media_streams.iter().filter(|s| s.kind == "Audio").collect();
+    let known = |n: &i32| all.iter().any(|s| s.index == *n);
+    want.audio
+        .filter(known)
+        .or_else(|| in_language(&all, &want.audio_languages).map(|s| s.index))
+        .or(source.default_audio_stream_index.filter(known))
+        .or_else(|| all.iter().find(|s| s.is_default).or(all.first()).map(|s| s.index))
+}
+
+fn choose_subtitle(source: &MediaSource, want: &Want) -> Option<i32> {
+    let all: Vec<_> = source.media_streams.iter().filter(|s| s.kind == "Subtitle").collect();
+    if let Some(picked) = want.subtitle {
+        return picked.filter(|n| all.iter().any(|s| s.index == *n));
+    }
+    let chosen = in_language(&all, &want.subtitle_languages).or(all.iter().find(|s| s.is_default).copied());
+    chosen.filter(|_| want.show_subtitles).map(|s| s.index)
 }
 
 /// The series whose seasons and episodes belong on this item's page.

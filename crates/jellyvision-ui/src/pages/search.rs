@@ -1,20 +1,21 @@
 use super::scroller;
 use crate::icons::*;
 use crate::parts::{CAPTION, Room, Tile, empty, shelf};
-use crate::state::{Page, Ui};
+use crate::state::{Page, Results, Ui};
 use jellyvision_core::{Item, ItemKind};
 use rune::{Align, El, TextStyle, Tx, col, el, icon, row, text_input};
 
 /// Results in the order they are shown, each with its heading.
-const GROUPS: [(&str, &[ItemKind]); 4] = [
+const GROUPS: [(&str, &[ItemKind]); 5] = [
     ("Films", &[ItemKind::Movie, ItemKind::Video, ItemKind::MusicVideo]),
     ("Series", &[ItemKind::Series]),
     ("Episodes", &[ItemKind::Episode]),
     ("Collections", &[ItemKind::BoxSet]),
+    ("People", &[ItemKind::Person]),
 ];
 
 fn group(s: &Ui, n: usize) -> impl Iterator<Item = &Item> {
-    s.results.iter().flat_map(|(_, items)| items).filter(move |i| GROUPS[n].1.contains(&i.kind))
+    s.results.iter().flat_map(|r| &r.items).filter(move |i| GROUPS[n].1.contains(&i.kind))
 }
 
 pub(super) fn view(s: &Ui, room: Room) -> El {
@@ -45,13 +46,16 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
     let mut page = scroller(s, room, Page::Search.key()).child(row().pl(room.left()).pt(34.0).pb(28.0).child(field));
     let below = |message: El| row().pl(room.left()).pt(24.0).child(message);
 
-    let Some((query, items)) = &s.results else {
+    let Some(Results { query, items, searching }) = &s.results else {
         return page.child(below(empty(
             s,
             "Find something to watch",
-            "Search looks through everything stored on this computer, so it also works without the server.",
+            "Without the server, search still finds what is stored on this computer.",
         )));
     };
+    if items.is_empty() && *searching {
+        return page.child(below(empty(s, &format!("Looking for “{query}”"), "Asking the server.")));
+    }
     if items.is_empty() {
         return page.child(below(empty(
             s,

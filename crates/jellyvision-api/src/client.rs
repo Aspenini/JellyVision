@@ -210,6 +210,46 @@ impl Client {
         self.get(&format!("Items/{id}"), &[("userId", self.user()?), ("fields", DETAIL_FIELDS)]).await
     }
 
+    /// The titles in a collection, in the order it is set to show them.
+    pub async fn collection(&self, id: &str) -> Result<Vec<Item>, ApiError> {
+        let query = [("userId", self.user()?), ("parentId", id), ("fields", LIST_FIELDS)];
+        Ok(self.get::<ItemPage>("Items", &query).await?.items)
+    }
+
+    /// Everything a person had a part in, newest first. Episodes are left to their series.
+    pub async fn titles_with(&self, person: &str) -> Result<Vec<Item>, ApiError> {
+        let query = [
+            ("userId", self.user()?),
+            ("personIds", person),
+            ("recursive", "true"),
+            ("includeItemTypes", "Movie,Series,Video,MusicVideo"),
+            ("sortBy", "PremiereDate,ProductionYear,SortName"),
+            ("sortOrder", "Descending"),
+            ("fields", LIST_FIELDS),
+        ];
+        Ok(self.get::<ItemPage>("Items", &query).await?.items)
+    }
+
+    /// Items of `kinds` whose name matches `text`.
+    pub async fn search(&self, text: &str, kinds: &str, limit: usize) -> Result<Vec<Item>, ApiError> {
+        let limit = limit.to_string();
+        let query = [
+            ("userId", self.user()?),
+            ("searchTerm", text),
+            ("recursive", "true"),
+            ("includeItemTypes", kinds),
+            ("limit", &*limit),
+            ("fields", LIST_FIELDS),
+        ];
+        Ok(self.get::<ItemPage>("Items", &query).await?.items)
+    }
+
+    pub async fn search_people(&self, text: &str, limit: usize) -> Result<Vec<Item>, ApiError> {
+        let limit = limit.to_string();
+        let query = [("userId", self.user()?), ("searchTerm", text), ("limit", &*limit)];
+        Ok(self.get::<ItemPage>("Persons", &query).await?.items)
+    }
+
     pub async fn resume(&self, limit: usize) -> Result<Vec<Item>, ApiError> {
         let limit = limit.to_string();
         let query = [("userId", self.user()?), ("limit", &*limit), ("mediaTypes", "Video"), ("fields", LIST_FIELDS)];
@@ -280,18 +320,27 @@ impl Client {
 
     /// Asks the server how `id` can be played. libmpv decodes practically everything, so the
     /// profile offers direct play for all containers and keeps HLS only as the way out.
+    ///
+    /// With `streams`, the server converts the file, with exactly those streams in it.
     pub async fn playback_info(
         &self,
         id: &str,
         max_bitrate: Option<u64>,
         allow_direct: bool,
+        streams: Option<&Streams<'_>>,
     ) -> Result<PlaybackInfo, ApiError> {
+        let allow_direct = allow_direct && streams.is_none();
         let direct = if allow_direct { json!([{ "Type": "Video" }, { "Type": "Audio" }]) } else { json!([]) };
-        let subtitles: Vec<_> = ["ass", "ssa", "srt", "subrip", "vtt", "pgssub", "dvdsub", "dvbsub"]
+        let mut subtitles: Vec<_> = ["ass", "ssa", "srt", "subrip", "vtt", "pgssub", "dvdsub", "dvbsub"]
             .iter()
             .flat_map(|f| ["Embed", "External"].map(|method| json!({ "Format": f, "Method": method })))
             .collect();
-        let body = json!({
+        if streams.is_some() {
+            // Servers can't take these pictures out of a video as a file of their own, only draw
+            // them into it. Saying so here is what makes them offer that.
+            subtitles.retain(|s| s["Format"] != "dvdsub" && s["Format"] != "dvbsub");
+        }
+        let mut body = json!({
             "UserId": self.user()?,
             "MaxStreamingBitrate": max_bitrate.unwrap_or(400_000_000),
             "EnableDirectPlay": allow_direct,
@@ -309,8 +358,22 @@ impl Client {
                 "SubtitleProfiles": subtitles,
             },
         });
+        if let Some(s) = streams {
+            body["MediaSourceId"] = json!(s.source);
+            body["AudioStreamIndex"] = json!(s.audio);
+            // Without a number the server would pick one itself, and may draw it into the picture.
+            body["SubtitleStreamIndex"] = json!(s.subtitle.unwrap_or(-1));
+        }
         let request = self.request(Method::POST, &format!("Items/{id}/PlaybackInfo"))?.json(&body);
         Ok(request.send().await?.error_for_status()?.json().await?)
+    }
+
+    /// Has the server stop converting for `session`, which nobody is watching any more.
+    pub async fn stop_converting(&self, session: &str) -> Result<(), ApiError> {
+        let query = [("deviceId", &*self.0.device.id), ("playSessionId", session)];
+        let request = self.request(Method::DELETE, "Videos/ActiveEncodings")?.query(&query);
+        request.send().await?.error_for_status()?;
+        Ok(())
     }
 
     /// The original file, byte for byte. Authorised by header.
@@ -380,6 +443,14 @@ impl Client {
 }
 
 /// A media file on its way.
+/// What goes into a converted video, by the numbers the streams have in the file.
+#[derive(Clone, Copy, Debug)]
+pub struct Streams<'a> {
+    pub source: &'a str,
+    pub audio: Option<i32>,
+    pub subtitle: Option<i32>,
+}
+
 pub struct Download {
     pub status: u16,
     /// The ones that matter to a player.

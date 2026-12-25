@@ -57,6 +57,31 @@ impl App {
         self.wait("sign-in", |e| matches!(e, Event::SignedIn(_)).then_some(()));
     }
 
+    fn playable(&self) -> Arc<Playback> {
+        self.wait("playback", |e| match e {
+            Event::Playable(p) => Some(p.clone()),
+            Event::PlayFailed(why) => panic!("{why}"),
+            _ => None,
+        })
+    }
+
+    /// Waits until the server has had its say too.
+    fn search(&self, text: &str) -> Vec<Item> {
+        self.engine.send(Command::Search(text.into()));
+        self.wait("search results", |e| match e {
+            Event::SearchResults { query, items, searching: false } if query == text => Some(items.clone()),
+            _ => None,
+        })
+    }
+
+    fn titles(&self, id: &str) -> Vec<String> {
+        self.engine.send(Command::Detail(id.into()));
+        self.wait("the titles", |e| match e {
+            Event::Detail(d) if d.item.id == id => Some(d.titles.as_ref()?.iter().map(|i| i.id.clone()).collect()),
+            _ => None,
+        })
+    }
+
     fn whole_library(&self, id: &str, size: usize) -> Arc<[Card]> {
         self.engine.send(Command::Library { id: id.into(), sort: Sort::Name, filter: Filter::All });
         self.wait("the library", |e| match e {
@@ -145,9 +170,9 @@ fn a_second_sync_asks_only_for_changes_and_notices_deletions() {
     server.remove("movie00100");
     app.engine.send(Command::Refresh);
     app.whole_library("library-movies", 649);
-    // Two deltas and a count for each of two libraries, and one list of ids.
+    // Two deltas and a count for each of three libraries, and one list of ids.
     std::thread::sleep(Duration::from_millis(300));
-    assert!(server.count("GET /Items") - before <= 7, "{}", server.count("GET /Items") - before);
+    assert!(server.count("GET /Items") - before <= 10, "{}", server.count("GET /Items") - before);
 }
 
 #[test]
@@ -155,12 +180,14 @@ fn playing_goes_through_the_relay_and_the_place_is_kept() {
     let (server, _dir, app) = fresh(20);
     app.sign_in(&server);
     let play = |item: &str, transcode| {
-        app.engine.send(Command::Play { item: item.into(), quality: Quality::Original, from_start: false, transcode });
-        app.wait("playback", |e| match e {
-            Event::Playable(p) => Some(p.clone()),
-            Event::PlayFailed(why) => panic!("{why}"),
-            _ => None,
-        })
+        app.engine.send(Command::Play {
+            item: item.into(),
+            quality: Quality::Original,
+            from_start: false,
+            transcode,
+            want: Want::default(),
+        });
+        app.playable()
     };
     let p = play("series003s1e8", false);
     assert!(p.url.starts_with("http://127.0.0.1:") && !p.url.contains(jellyvision_testserver::TOKEN));
@@ -177,6 +204,12 @@ fn playing_goes_through_the_relay_and_the_place_is_kept() {
     app.wait("the new place", |e| {
         matches!(e, Event::UserData { data, .. } if data.playback_position_ticks == 6_000_000_000).then_some(())
     });
+    // The place is kept here first; the server hears of it a moment later.
+    let start = Instant::now();
+    while server.posted("/Sessions/Playing/Stopped").is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(server.posted("/Sessions/Playing/Stopped")[0]["PlayMethod"], "DirectPlay");
     assert_eq!(play("series003s1e8", false).start, 600.0);
     let p = play("series003s1e8", true);
@@ -191,6 +224,92 @@ fn playing_goes_through_the_relay_and_the_place_is_kept() {
     drop(app);
     assert!(start.elapsed() < Duration::from_secs(2));
     assert_eq!(server.posted("/Sessions/Playing/Stopped")[1]["PositionTicks"], 7_200_000_000_i64);
+}
+
+#[test]
+fn a_collection_lists_its_titles_in_order_also_without_the_server() {
+    let (server, _dir, app) = fresh(40);
+    app.sign_in(&server);
+    let expected = ["movie00031", "movie00004", "movie00012", "series002"];
+    assert_eq!(app.titles("collection0"), expected);
+    assert!(app.titles("collection2").is_empty(), "an empty one is known to be empty");
+    server.set_online(false);
+    assert_eq!(app.titles("collection0"), expected);
+}
+
+#[test]
+fn search_also_finds_what_was_never_opened_here() {
+    let (server, _dir, app) = fresh(40);
+    app.sign_in(&server);
+    app.whole_library("library-movies", 40);
+    // No series' page was opened, so the only episodes stored are the ones on the home page.
+    let episodes = app.search("silent");
+    assert!(episodes.iter().filter(|i| i.kind == ItemKind::Episode).count() > 8);
+    let films = episodes.iter().filter(|i| i.kind == ItemKind::Movie).map(|i| &i.id);
+    let once: std::collections::HashSet<_> = films.clone().collect();
+    assert!(films.count() == once.len() && !once.is_empty(), "nothing is listed twice");
+
+    let people = app.search("okafor");
+    assert_eq!(people.iter().map(|i| (i.kind, &*i.name)).collect::<Vec<_>>(), [(ItemKind::Person, "Tobias Okafor")]);
+    assert_eq!(app.titles(&people[0].id).len(), 40 + 36, "every film and series lists them");
+    assert_eq!(app.search("lighthouse coll")[0].kind, ItemKind::BoxSet);
+
+    // Typing on doesn't ask the server for every letter.
+    let before = server.count("GET /Persons");
+    for text in ["g", "go", "gol", "gold"] {
+        app.engine.send(Command::Search(text.into()));
+    }
+    app.search("golden");
+    assert_eq!(server.count("GET /Persons") - before, 1);
+
+    server.set_online(false);
+    assert!(app.search("silent").iter().any(|i| i.kind == ItemKind::Movie), "what is stored still turns up");
+}
+
+#[test]
+fn a_converted_video_brings_the_sound_and_subtitles_asked_for() {
+    let (server, _dir, app) = fresh(5);
+    app.sign_in(&server);
+    let play = |quality, transcode, want| {
+        let item = "movie00001".into();
+        app.engine.send(Command::Play { item, quality, from_start: true, transcode, want });
+        app.playable()
+    };
+    let list = |l: &str| vec![l.to_owned()];
+    let chosen = |offers: &[Offer]| offers.iter().find(|o| o.selected).map(|o| o.stream);
+    let shown = |p: &Playback| p.subtitles.iter().find(|s| s.selected).map(|s| s.stream);
+
+    // The original has everything inside, for the player to choose from.
+    let p = play(Quality::Original, false, Want::default());
+    assert_eq!((p.method, p.audio.len(), p.drawn.len(), p.subtitles.len()), (api::PlayMethod::DirectPlay, 0, 0, 0));
+
+    // Too much for the chosen quality, so it is converted: subtitles arrive as files.
+    let p = play(Quality::Low, false, Want::default());
+    assert_eq!((p.method, p.audio.len(), chosen(&p.audio)), (api::PlayMethod::Transcode, 2, Some(1)));
+    assert_eq!(p.subtitles.iter().map(|s| s.stream).collect::<Vec<_>>(), [3, 4]);
+    assert_eq!((shown(&p), chosen(&p.drawn), p.drawn.len()), (None, None, 1));
+    assert!(p.subtitles.iter().all(|s| s.url.starts_with("http://127.0.0.1:") && !s.url.starts_with(server.address())));
+
+    // The languages from the settings count here too.
+    let german =
+        Want { audio_languages: list("ger"), subtitle_languages: list("ger"), show_subtitles: true, ..Want::default() };
+    let p = play(Quality::Original, true, german.clone());
+    assert_eq!((chosen(&p.audio), shown(&p)), (Some(2), Some(4)));
+    assert!(p.url.contains("AudioStreamIndex=2") && !p.url.contains("SubtitleStreamIndex"), "{}", p.url);
+
+    // What was picked while watching goes before them; pictures end up in the video itself.
+    let p = play(Quality::Original, true, Want { audio: Some(1), subtitle: Some(Some(5)), ..german.clone() });
+    assert_eq!((chosen(&p.audio), shown(&p), chosen(&p.drawn)), (Some(1), None, Some(5)));
+    assert!(p.url.contains("SubtitleStreamIndex=5"), "{}", p.url);
+    let off = play(Quality::Original, true, Want { subtitle: Some(None), ..german });
+    assert_eq!((shown(&off), chosen(&off.drawn)), (None, None));
+
+    app.engine.send(Command::Replaced(p));
+    let start = Instant::now();
+    while server.count("DELETE /Videos/ActiveEncodings") == 0 {
+        assert!(start.elapsed() < Duration::from_secs(5), "the server is told to stop converting the old one");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]

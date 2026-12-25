@@ -148,7 +148,7 @@ pub struct MediaStream {
     pub channels: Option<i32>,
     /// `SDR`, `HDR10`, `DOVIWithHDR10`, `HLG`, ...
     pub video_range_type: Option<String>,
-    /// Server-relative address of an external subtitle file.
+    /// Server-relative address of the subtitles as a file, where the player has to fetch them.
     pub delivery_url: Option<String>,
 }
 

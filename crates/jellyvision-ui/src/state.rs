@@ -66,6 +66,13 @@ pub(crate) struct Shelf {
     pub version: u64,
 }
 
+pub(crate) struct Results {
+    pub query: String,
+    pub items: Vec<Item>,
+    /// The server may still add to them.
+    pub searching: bool,
+}
+
 /// The item the home page is about, and the one it will be about once its picture is there.
 #[derive(Default)]
 pub(crate) struct Spotlight {
@@ -94,7 +101,7 @@ pub struct Ui {
     pub(crate) detail_failed: Option<String>,
     pub(crate) season: Option<String>,
     pub(crate) query: TextEdit,
-    pub(crate) results: Option<(String, Vec<Item>)>,
+    pub(crate) results: Option<Results>,
     pub(crate) watching: Option<Watching>,
     pub(crate) notice: Option<(String, f64)>,
     /// Brightness of the scenery behind a page, dimmed as the page scrolls over it.
@@ -231,11 +238,23 @@ impl Ui {
                 }
                 if self.detail.as_ref().is_none_or(|d| d.item.id != detail.item.id) {
                     self.season = first_season(&detail);
+                    // With nothing to play, a remote starts from here; unless it came back to
+                    // where it had been.
+                    let gathers = matches!(detail.item.kind, ItemKind::BoxSet | ItemKind::Person);
+                    if gathers && self.pages.last().is_some_and(|p| p.1.is_none()) {
+                        tx.focus_when_shown("favorite", tx.focus_visible());
+                    }
                 }
                 self.detail = Some(*detail);
             }
             Event::DetailFailed(id) => self.detail_failed = Some(id),
-            Event::SearchResults { query, items } => self.results = Some((query, items)),
+            Event::SearchResults { query, items, searching } => {
+                // A late answer to something that isn't being asked any more.
+                if query != self.query.text.trim() {
+                    return false;
+                }
+                self.results = Some(Results { query, items, searching });
+            }
             Event::Art { image, bytes } => {
                 self.art.arrived(&image, bytes);
                 return false;
@@ -245,11 +264,7 @@ impl Ui {
             }
             Event::UserData { id, data } => self.update_marks(&id, &data),
             Event::Playable(playback) => return self.on_playable(playback),
-            Event::PlayFailed(why) => {
-                if let Some(w) = &mut self.watching {
-                    w.error = Some(why);
-                }
-            }
+            Event::PlayFailed(why) => self.on_play_failed(why),
             Event::Network(now) => {
                 if now == Network::Online {
                     self.art.retry_missing();
@@ -279,11 +294,12 @@ impl Ui {
         }
         if let Some(d) = &mut self.detail {
             set(&mut d.item);
-            d.episodes.iter_mut().chain(&mut d.similar).chain(&mut d.seasons).for_each(set);
+            let titles = d.titles.iter_mut().flatten();
+            d.episodes.iter_mut().chain(&mut d.similar).chain(&mut d.seasons).chain(titles).for_each(set);
         }
         self.spotlight.shown.iter_mut().for_each(set);
-        if let Some((_, items)) = &mut self.results {
-            items.iter_mut().for_each(set);
+        if let Some(r) = &mut self.results {
+            r.items.iter_mut().for_each(set);
         }
     }
 

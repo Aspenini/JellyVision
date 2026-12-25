@@ -53,10 +53,7 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
         return page.child(row().pl(room.left()).pt(40.0).child(message));
     }
 
-    let target = room.poster();
-    let cols = (((room.content() + GAP) / (target + GAP)).floor() as usize).max(2);
-    let w = ((room.content() - GAP * (cols - 1) as f32) / cols as f32).floor();
-    let h = (w * 1.5).round();
+    let (cols, w, h) = room.posters();
     page.child(
         col()
             .key("grid")
