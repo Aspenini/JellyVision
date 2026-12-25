@@ -449,6 +449,11 @@ impl Ui {
     }
 
     pub(crate) fn toggle_pause(&mut self, tx: &mut Tx) {
+        let paused = self.watching.as_ref().is_some_and(|w| w.status.paused);
+        self.set_paused(!paused, tx);
+    }
+
+    pub(crate) fn set_paused(&mut self, paused: bool, tx: &mut Tx) {
         let Some(w) = &self.watching else { return };
         if w.status.phase == Phase::Ended {
             self.video.with(|p| {
@@ -456,7 +461,6 @@ impl Ui {
                 p.set_paused(false);
             });
         } else {
-            let paused = !w.status.paused;
             self.video.with(|p| p.set_paused(paused));
         }
         self.show_controls(tx);
@@ -539,6 +543,9 @@ impl Ui {
     }
 
     pub(crate) fn on_player_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if matches!(event.key, Key::Media(_)) && !self.takes_media_key() {
+            return true;
+        }
         let volume = self.config.volume;
         let shown = self.watching.as_ref().is_some_and(|w| w.controls);
         match &event.key {

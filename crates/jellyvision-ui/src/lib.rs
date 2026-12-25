@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod art;
+mod desk;
 mod format;
 mod icons;
 mod pages;

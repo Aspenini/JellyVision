@@ -1,7 +1,8 @@
 //! The player and the surface its pictures land on.
 
 use jellyvision_player::{
-    FrameSink, Media, MemoryFrame, MpvPlayer, Options, Player, Preferences, Screen, Status, SystemScreen,
+    Controls, FrameSink, Media, MemoryFrame, MpvPlayer, NoControls, Now, Options, Player, Preferences, Press, Screen,
+    Status, SystemScreen, system_controls,
 };
 use rune::Waker;
 use rune::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, PlaneRecycler};
@@ -15,6 +16,7 @@ pub struct Video {
     waker: Waker,
     options: Options,
     screen: Mutex<Box<dyn Screen>>,
+    controls: Mutex<Box<dyn Controls>>,
 }
 
 #[derive(Default)]
@@ -36,12 +38,24 @@ impl Video {
         let slot = Slot { volume, ..Slot::default() };
         let wake = waker.clone();
         let screen = Mutex::new(Box::new(SystemScreen::new(Arc::new(move || wake()))) as Box<dyn Screen>);
-        Self { surface, slot: Arc::new(Mutex::new(slot)), waker, options, screen }
+        let wake = waker.clone();
+        // What makes no sound keeps out of sight as well.
+        let controls = Mutex::new(match options.silent {
+            true => Box::new(NoControls),
+            false => system_controls(Arc::new(move || wake())),
+        });
+        Self { surface, slot: Arc::new(Mutex::new(slot)), waker, options, screen, controls }
     }
 
-    /// With a player and a screen of the caller's making, for tests.
-    pub fn with_player(waker: Waker, player: Box<dyn Player>, screen: Box<dyn Screen>) -> Self {
-        let video = Self { screen: Mutex::new(screen), ..Self::new(waker, 100.0, Options::default()) };
+    /// With everything of the caller's making, for tests.
+    pub fn with_player(
+        waker: Waker,
+        player: Box<dyn Player>,
+        screen: Box<dyn Screen>,
+        controls: Box<dyn Controls>,
+    ) -> Self {
+        let own = Self::new(waker, 100.0, Options { silent: true });
+        let video = Self { screen: Mutex::new(screen), controls: Mutex::new(controls), ..own };
         video.slot().player = Some(player);
         video
     }
@@ -51,6 +65,16 @@ impl Video {
         let mut screen = self.screen.lock().unwrap_or_else(PoisonError::into_inner);
         screen.fit(fps);
         screen.is_switching()
+    }
+
+    /// Keeps the system's media controls in step. `None` takes them away.
+    pub fn show_outside(&self, now: Option<Now>) {
+        self.controls.lock().unwrap_or_else(PoisonError::into_inner).show(now);
+    }
+
+    /// The next button pressed there.
+    pub fn pressed_outside(&self) -> Option<Press> {
+        self.controls.lock().unwrap_or_else(PoisonError::into_inner).pressed()
     }
 
     fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {

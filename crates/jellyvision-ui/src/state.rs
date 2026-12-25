@@ -1,4 +1,5 @@
 use crate::art::{self, Art};
+use crate::desk::Cover;
 use crate::pages::add_to::Adding;
 use crate::queue::Queue;
 use crate::theme::{Theme, theme};
@@ -112,6 +113,10 @@ pub struct Ui {
     pub(crate) watching: Option<Watching>,
     /// Several things to play. Without one, an episode is still followed by the next.
     pub(crate) queue: Option<Queue>,
+    /// The picture for the system's media controls.
+    pub(crate) cover: Option<Cover>,
+    /// When a media key last did something, by whichever way it came.
+    pub(crate) media_key: Option<std::time::Instant>,
     /// Whether the window fills the screen, as of the last view.
     pub(crate) full: Cell<bool>,
     /// The frame rate the screen was asked to fit.
@@ -160,6 +165,8 @@ impl Ui {
             results: None,
             watching: None,
             queue: None,
+            cover: None,
+            media_key: None,
             full: Cell::new(false),
             fitted: None,
             devices: Arc::new([]),
@@ -185,6 +192,7 @@ impl Ui {
         changed |= self.follow_spotlight(tx);
         changed |= self.follow_playback(tx);
         self.fit_screen();
+        changed |= self.follow_system_controls(tx);
         if self.watching.is_none()
             && *self.page() == Page::Settings
             && let Ok(Some(status)) = self.video.status()
@@ -303,6 +311,9 @@ impl Ui {
                 self.results = Some(Results { query, items, searching });
             }
             Event::Art { image, bytes } => {
+                if let Some(cover) = self.cover.as_mut().filter(|c| c.image == image) {
+                    cover.file = bytes.as_deref().map(Into::into);
+                }
                 self.art.arrived(&image, bytes);
                 return false;
             }

@@ -3,11 +3,13 @@
 //! A [`Player`] is told what to play and answers with a [`Status`]. Pictures go to a
 //! [`FrameSink`], which the UI implements, on the player's own thread.
 
+mod controls;
 mod mpv;
 mod screen;
 
 use std::sync::Arc;
 
+pub use controls::{Controls, NoControls, Now, Press, system_controls};
 pub use mpv::MpvPlayer;
 pub use screen::{FixedScreen, Screen, SystemScreen};
 

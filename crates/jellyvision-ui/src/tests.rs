@@ -4,7 +4,9 @@
 use crate::state::{Page, Stage, Ui};
 use crate::video::Video;
 use jellyvision_core::{Account, Config, Dirs, Engine, SecretStore};
-use jellyvision_player::{Device, Media, Phase, Player, Preferences, Screen, Status, Track, TrackKind};
+use jellyvision_player::{
+    Controls, Device, Media, Now, Phase, Player, Preferences, Press, Screen, Status, Track, TrackKind,
+};
 use jellyvision_testserver::{Server, TOKEN};
 use rune::{Env, Key, KeyEvent, Runtime};
 use std::sync::{Arc, Mutex};
@@ -126,9 +128,32 @@ impl Screen for FakeScreen {
     }
 }
 
+/// What it shows, and what is still to be pressed.
+#[derive(Clone, Default)]
+struct FakeControls(Arc<Mutex<(Option<Now>, Vec<Press>)>>);
+
+impl FakeControls {
+    fn press(&self, what: Press) {
+        self.0.lock().unwrap().1.push(what);
+    }
+    fn shown(&self) -> Option<Now> {
+        self.0.lock().unwrap().0.clone()
+    }
+}
+
+impl Controls for FakeControls {
+    fn show(&mut self, now: Option<Now>) {
+        self.0.lock().unwrap().0 = now;
+    }
+    fn pressed(&mut self) -> Option<Press> {
+        self.0.lock().unwrap().1.pop()
+    }
+}
+
 struct Test {
     rt: Runtime<Ui>,
     player: Fake,
+    controls: FakeControls,
     screen: FakeScreen,
     server: Server,
     _dir: tempfile::TempDir,
@@ -152,13 +177,15 @@ impl Test {
         let fake = Box::new(player.clone());
         let fake_screen = FakeScreen::default();
         let screen = Box::new(fake_screen.clone());
+        let controls = FakeControls::default();
+        let fake_controls = Box::new(controls.clone());
         let app = crate::app(move |waker| {
             let wake = waker.clone();
             let engine = Engine::start(config.clone(), dirs, Arc::new(Known), "Test".into(), move || wake()).unwrap();
-            Ui::new(engine, config, Video::with_player(waker.clone(), fake, screen), waker)
+            Ui::new(engine, config, Video::with_player(waker.clone(), fake, screen, fake_controls), waker)
         });
         let rt = app.headless_runtime((1280.0, 800.0), Env::new(true, 1.0));
-        Self { rt, player, screen: fake_screen, server, _dir: dir }
+        Self { rt, player, controls, screen: fake_screen, server, _dir: dir }
     }
 
     /// Home, with everything on it.
@@ -734,6 +761,31 @@ fn a_library_is_narrowed_down_and_stays_so() {
     assert!(t.says("Filters (1)"));
     t.click("filters-clear");
     t.until("everything", |t| cards(t) == 300);
+}
+
+#[test]
+fn the_systems_media_controls_show_what_plays_and_work() {
+    let mut t = Test::home();
+    assert!(t.controls.shown().is_none());
+    t.play_next_up();
+    t.until("the picture", |t| t.controls.shown().is_some_and(|n| n.picture.is_some()));
+    let shown = t.controls.shown().unwrap();
+    assert!(shown.subtitle.ends_with("S1 E4") && shown.has_next && !shown.paused, "{shown:?}");
+    t.controls.press(Press::Pause);
+    t.until("the pause", |t| t.controls.shown().is_some_and(|n| n.paused));
+    // The same key once more, by way of the window.
+    t.press(Key::Media(rune::MediaKey::PlayPause));
+    assert!(t.controls.shown().unwrap().paused, "one press, one pause");
+    std::thread::sleep(Duration::from_millis(450));
+    t.press(Key::Media(rune::MediaKey::PlayPause));
+    assert!(!t.controls.shown().unwrap().paused);
+    t.controls.press(Press::Seek(90.0));
+    t.until("the skip", |t| t.player.last() == "seek 90 true");
+    std::thread::sleep(Duration::from_millis(450));
+    t.controls.press(Press::Stop);
+    t.until("the end", |t| t.rt.state.watching.is_none());
+    t.pass(0.1);
+    assert!(t.controls.shown().is_none());
 }
 
 #[test]
