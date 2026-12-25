@@ -166,6 +166,9 @@ fn bottom(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
     if tracks(TrackKind::Subtitle) > 0 {
         right = right.child(menu_button("player-subtitles", &SUBTITLES, "Subtitles", Menu::Subtitles));
     }
+    if !w.chapters().is_empty() {
+        right = right.child(menu_button("player-chapters", &CHAPTERS, "Chapters", Menu::Chapters));
+    }
     right = right.child(menu_button("player-speed", &SPEED, "Speed", Menu::Speed)).child(
         control(
             "player-full",
@@ -209,7 +212,7 @@ fn jump(key: &str, face: &str, label: &str, by: f64) -> El {
 }
 
 /// A track to drag along: where playback is, or how loud.
-fn slider(key: &str, label: &str, w: f32, part: f32, ahead: f32) -> El {
+fn slider(key: &str, label: &str, w: f32, part: f32, ahead: f32, marks: Vec<El>) -> El {
     let part = part.clamp(0.0, 1.0);
     let bar = |to: f32, alpha: f32| {
         el().pin(Some(0.0), Some(12.0), None, None)
@@ -229,6 +232,7 @@ fn slider(key: &str, label: &str, w: f32, part: f32, ahead: f32) -> El {
         .child(bar(1.0, 0.24))
         .child(bar(ahead, 0.28))
         .child(bar(part, 1.0))
+        .children(marks)
         .child(
             el().pin(Some(w * part - 7.0), Some(7.0), None, None)
                 .size(14.0, 14.0)
@@ -241,7 +245,10 @@ fn slider(key: &str, label: &str, w: f32, part: f32, ahead: f32) -> El {
 fn scrub(w: &Watching, width: f32) -> El {
     let (time, duration) = (w.time(), w.duration());
     let part = |t: f64| if duration > 0.0 { (t / duration) as f32 } else { 0.0 };
-    slider("player-scrub", "Position", width, part(time), part(w.status.buffered))
+    let gaps = w.chapters().into_iter().map(|(at, _)| part(at)).filter(|p| *p > 0.0 && *p < 1.0).map(|p| {
+        el().pin(Some(width * p - 1.0), Some(12.0), None, None).size(2.0, 4.0).fill(Color::srgb(0)).a11y_hidden()
+    });
+    slider("player-scrub", "Position", width, part(time), part(w.status.buffered), gaps.collect())
         .range_value(time, 0.0, duration.max(1.0))
         .a11y_value(format!("{} of {}", format::clock(time), format::clock(duration)))
         .on_step(|s: &mut Ui, steps, tx| s.skip(f64::from(steps) * 10.0, tx))
@@ -286,7 +293,7 @@ fn volume(s: &Ui, w: &Watching) -> El {
             .on_press(|s: &mut Ui, tx: &mut Tx| s.toggle_mute(tx)),
         )
         .child(
-            slider("player-volume", "Volume", 96.0, (level / 100.0) as f32, 0.0)
+            slider("player-volume", "Volume", 96.0, (level / 100.0) as f32, 0.0, Vec::new())
                 .range_value(level, 0.0, 100.0)
                 .on_step(|s: &mut Ui, steps, tx| s.set_volume(s.config.volume + f64::from(steps) * 5.0, tx))
                 .on_set_value(|s: &mut Ui, to, tx| s.set_volume(to, tx))
@@ -384,6 +391,18 @@ fn menu(s: &Ui, w: &Watching, which: Menu, room: Room) -> El {
             // Drawn into the picture, they can't be moved.
             let own = w.choices(TrackKind::Subtitle).iter().any(|c| c.selected && matches!(c.pick, Pick::Player(_)));
             std::iter::once(off).chain(tracks(TrackKind::Subtitle)).chain(own.then_some(delay)).collect()
+        }
+        Menu::Chapters => {
+            let all = w.chapters();
+            let now = all.iter().rposition(|c| c.0 <= w.status.time + 0.5);
+            let each = all.into_iter().enumerate().map(|(n, (at, name))| {
+                let label = format!("{}  {name}", format::clock(at));
+                line(format!("chapter-{n}"), label, Some(n) == now).on_press(move |s: &mut Ui| {
+                    s.seek(at, true);
+                    s.close_menu();
+                })
+            });
+            each.collect()
         }
         Menu::Speed => SPEEDS
             .iter()

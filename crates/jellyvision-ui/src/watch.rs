@@ -19,6 +19,7 @@ pub(crate) enum Menu {
     Audio,
     Subtitles,
     Speed,
+    Chapters,
 }
 
 /// A sound track or subtitles to pick from, whoever has them.
@@ -154,6 +155,16 @@ impl Watching {
             || self.segment("Outro").is_some()
             || self.duration() > NEAR_END * 4.0 && left < NEAR_END;
         self.playback.as_ref()?.next.as_ref().filter(|_| over)
+    }
+
+    /// Where each chapter starts, with its name. A single one says nothing.
+    pub fn chapters(&self) -> Vec<(f64, String)> {
+        let all = self.playback.as_ref().map_or(&[][..], |p| &p.item.chapters);
+        let named = all.iter().enumerate().filter(|_| all.len() > 1).map(|(n, c)| {
+            let name = c.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| format!("Chapter {}", n + 1));
+            (jellyvision_core::api::ticks_to_seconds(c.start_position_ticks), name)
+        });
+        named.collect()
     }
 
     pub fn is_waiting(&self) -> bool {
@@ -414,6 +425,22 @@ impl Ui {
         self.show_controls(tx);
     }
 
+    /// One chapter on or back. Back leads to the start of this one first, unless that was just now.
+    fn skip_chapter(&mut self, on: bool, tx: &mut Tx) -> bool {
+        let Some(w) = &self.watching else { return false };
+        let (now, chapters) = (w.status.time, w.chapters());
+        let to = if on {
+            chapters.iter().find(|c| c.0 > now + 0.5)
+        } else {
+            chapters.iter().rev().find(|c| c.0 < now - 3.0).or(chapters.first())
+        };
+        let Some((at, name)) = to.cloned() else { return !chapters.is_empty() };
+        self.seek(at, true);
+        self.say(name);
+        self.show_controls(tx);
+        true
+    }
+
     pub(crate) fn seek(&mut self, to: f64, exact: bool) {
         self.video.with(|p| p.seek(to, exact));
     }
@@ -507,6 +534,7 @@ impl Ui {
             Key::Media(MediaKey::Rewind) => self.skip(-10.0, tx),
             Key::Media(MediaKey::Stop) => self.stop_watching(tx),
             Key::Function(11) => tx.toggle_full_screen(),
+            Key::PageUp | Key::PageDown => return self.skip_chapter(event.key == Key::PageDown, tx),
             // With a button focused, arrows move between buttons; these are what's left over.
             Key::Left if tx.focused().is_none() => self.skip(-10.0, tx),
             Key::Right if tx.focused().is_none() => self.skip(10.0, tx),

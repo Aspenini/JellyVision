@@ -225,6 +225,16 @@ pub struct Item {
     pub media_sources: Vec<MediaSource>,
     #[serde(deserialize_with = "or_default")]
     pub user_data: UserData,
+    #[serde(deserialize_with = "or_default")]
+    pub chapters: Vec<Chapter>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Chapter {
+    #[serde(deserialize_with = "or_default")]
+    pub start_position_ticks: i64,
+    pub name: Option<String>,
 }
 
 impl Item {

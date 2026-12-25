@@ -12,7 +12,8 @@ use std::time::Duration;
 /// What a grid or list needs.
 const LIST_FIELDS: &str = "SortName,Overview,Genres,DateCreated,ParentId,ChildCount";
 /// What a detail page needs on top.
-const DETAIL_FIELDS: &str = "SortName,Overview,Genres,DateCreated,ParentId,ChildCount,People,Taglines,MediaSources";
+const DETAIL_FIELDS: &str =
+    "SortName,Overview,Genres,DateCreated,ParentId,ChildCount,People,Taglines,MediaSources,Chapters";
 
 /// How this installation introduces itself to the server.
 #[derive(Clone, Debug)]

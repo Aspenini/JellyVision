@@ -566,6 +566,28 @@ fn subtitles_take_their_look_from_the_settings_and_their_timing_from_the_video()
 }
 
 #[test]
+fn chapters_can_be_picked_and_stepped_through() {
+    let mut t = Test::home();
+    t.play_next_up();
+    t.player.set(|s| s.time = 1000.0);
+    t.click("player-chapters");
+    assert!(t.says("15:00  A map") && t.says("1:00:00  Chapter 5"), "one without a name is counted");
+    t.click("chapter-2");
+    assert_eq!(t.player.last(), "seek 1800 true");
+    assert!(!t.has("player-menu"));
+    t.pass(0.1);
+    t.press(Key::PageDown);
+    assert_eq!(t.player.last(), "seek 2700 true");
+    t.player.set(|s| s.time = 2000.0);
+    t.pass(0.1);
+    t.press(Key::PageUp);
+    assert_eq!(t.player.last(), "seek 1800 true", "back to the start of this one");
+    t.pass(0.1);
+    t.press(Key::PageUp);
+    assert_eq!(t.player.last(), "seek 900 true", "and then to the one before");
+}
+
+#[test]
 fn an_idle_page_asks_for_no_more_frames() {
     let mut t = Test::home();
     t.pass(3.0);

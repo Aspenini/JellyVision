@@ -439,6 +439,9 @@ fn keep_details(new: &Item, old: Option<&Item>) -> Item {
         if item.media_sources.is_empty() {
             item.media_sources.clone_from(&old.media_sources);
         }
+        if item.chapters.is_empty() {
+            item.chapters.clone_from(&old.chapters);
+        }
     }
     item
 }

@@ -31,6 +31,7 @@ line_icons! {
     MUTED = r#"<path d="M4 9.7v4.6h3.4L12 18.2V5.8L7.4 9.7zM16 9.7l4.6 4.6M20.6 9.7 16 14.3"/>"#;
     AUDIO = r#"<path d="M4.5 10v4M8.3 7v10M12 4.5v15M15.7 8v8M19.5 10.5v3"/>"#;
     SUBTITLES = r#"<rect x="3.5" y="5.5" width="17" height="13" rx="2.2"/><path d="M7 11h4M14 11h3M7 14.8h6.5M16.5 14.8h.5"/>"#;
+    CHAPTERS = r#"<path d="M9 6.500h11M9 12h11M9 17.500h11M4.500 6.500h.01M4.500 12h.01M4.500 17.500h.01"/>"#;
     SPEED = r#"<path d="M5.6 18a8.5 8.5 0 1 1 12.8 0M12 13.5l3.8-4.6"/>"#;
     FULL = r#"<path d="M4.5 9V4.5H9M15 4.5h4.5V9M19.5 15v4.5H15M9 19.5H4.5V15"/>"#;
     WINDOWED = r#"<path d="M9 4.5V9H4.5M19.5 9H15V4.5M15 19.5V15h4.5M4.5 15H9v4.5"/>"#;

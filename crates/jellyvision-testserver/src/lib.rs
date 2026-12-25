@@ -463,12 +463,17 @@ fn catalogue(movies: usize) -> Vec<Value> {
         }
         item
     };
+    let chapters: Vec<_> = ["The lighthouse", "A map", "Out to sea", "The frozen coast", ""]
+        .iter()
+        .zip(0..)
+        .map(|(name, n)| json!({ "StartPositionTicks": n * 900 * TICKS, "Name": name }))
+        .collect();
     let mut all = Vec::new();
     for n in 0..movies {
         let id = format!("movie{n:05}");
         let extra = json!({
             "Type": "Movie", "RunTimeTicks": (80 + n as i64 * 13 % 75) * 60 * TICKS, "Taglines": ["Some maps lead home."],
-            "MediaSources": sources(&id),
+            "MediaSources": sources(&id), "Chapters": chapters,
         });
         let mut film = with(common(&id, &title(n), n), extra);
         // Some have a subtitle file beside them that doesn't say what language it is in.
@@ -501,7 +506,7 @@ fn catalogue(movies: usize) -> Vec<Value> {
                     "Type": "Episode", "SeriesId": series, "SeriesName": name, "SeasonId": season_id, "SeasonName": season_name,
                     "IndexNumber": episode, "ParentIndexNumber": season, "RunTimeTicks": (42 + episode as i64) * 60 * TICKS,
                     "ParentBackdropItemId": series, "ParentBackdropImageTags": ["b1"], "SeriesPrimaryImageTag": "t1",
-                    "BackdropImageTags": [], "MediaSources": sources(&id),
+                    "BackdropImageTags": [], "MediaSources": sources(&id), "Chapters": chapters,
                 });
                 all.push(with(common(&id, &title, episode + s), extra));
             }

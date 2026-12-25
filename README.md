@@ -33,6 +33,7 @@ the Secret Service.
 | Search | `/` or Ctrl+F | Y |
 | Play or pause | Space or `K` | Start |
 | Back or forward | `J`, `L`, or left and right | LT, RT |
+| Chapter back, on | Page Up, Page Down | LB, RB |
 | Volume, mute | `+`, `-`, `M` | |
 | Next audio track, next subtitles | `A`, `S` | |
 | Subtitles earlier, later | `G`, `H` | |
