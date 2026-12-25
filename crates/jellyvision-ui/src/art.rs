@@ -134,6 +134,10 @@ pub fn poster(id: &str, tag: Option<&str>, width: f32) -> Option<ImageRef> {
 pub fn poster_of(item: &Item, width: f32) -> Option<ImageRef> {
     match (item.kind, &item.series_id, &item.series_primary_image_tag) {
         (ItemKind::Episode, Some(series), Some(tag)) => Some(image(series, ImageKind::Primary, tag, width)),
+        // Songs rarely have a picture of their own.
+        (ItemKind::Audio, ..) if !item.image_tags.contains_key("Primary") => {
+            poster(item.album_id.as_deref()?, item.album_primary_image_tag.as_deref(), width)
+        }
         _ => poster(&item.id, item.image_tags.get("Primary").map(String::as_str), width),
     }
 }

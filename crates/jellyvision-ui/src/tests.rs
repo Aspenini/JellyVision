@@ -789,6 +789,62 @@ fn the_systems_media_controls_show_what_plays_and_work() {
 }
 
 #[test]
+fn music_plays_below_the_pages_with_its_words_and_queue() {
+    let mut t = Test::home();
+    t.click("rail-page-library-library-music");
+    t.until("the albums", |t| t.has("album00"));
+    t.click("album00");
+    t.until("its songs", |t| t.has("play-track-2"));
+    t.click("play-track-2");
+    let song = |t: &Test| t.rt.state.watching.as_ref().filter(|w| w.playback.is_some()).map(|w| w.id.clone());
+    t.until("the third song", |t| song(t).as_deref() == Some("album00song03"));
+    assert!(t.has("music-bar") && t.has("play-track-2"), "the page is still there");
+    assert_eq!(t.rt.state.queue.as_ref().map(|q| (q.at, q.items.len())), Some((2, 9)));
+    t.until("the controls outside", |t| {
+        t.controls.shown().is_some_and(|n| n.music && n.subtitle == "The Harbour Lights")
+    });
+
+    // The keys still belong to the page.
+    t.press(Key::Escape);
+    t.until("the albums again", |t| t.has("album00"));
+    assert!(song(&t).is_some());
+    t.click("music-toggle");
+    t.until("the pause", |t| t.rt.state.watching.as_ref().unwrap().status.paused);
+    t.click("music-toggle");
+
+    t.click("music-open");
+    t.until("the words", |t| t.has("lyric-3"));
+    t.click("lyric-3");
+    assert_eq!(t.player.last(), "seek 20 true");
+    t.until("the line", |t| t.rt.state.watching.as_ref().unwrap().line_now() == Some(3));
+    t.click("music-queue");
+    t.click("queue-5");
+    t.until("the sixth song", |t| song(t).as_deref() == Some("album00song06"));
+    t.press(Key::Escape);
+    assert!(t.has("music-bar") && !t.has("music-page"));
+    t.player.set(|s| s.phase = Phase::Ended);
+    t.until("the seventh", |t| song(t).as_deref() == Some("album00song07"));
+
+    // Songs from the whole library, then a film, which takes over.
+    t.click("part-Songs");
+    t.until("the songs", |t| t.has("song-1"));
+    t.click("song-1");
+    let second = t.rt.state.shelf.as_ref().unwrap().cards[1].id.clone();
+    t.until("the second", |t| song(t).as_ref() == Some(&second));
+    assert!(t.rt.state.queue.as_ref().unwrap().items.len() > 100);
+    t.click("part-Artists");
+    t.until("the artists", |t| t.has("artist1"));
+    t.click("artist1");
+    t.until("the artist", |t| t.has("title:album10") && t.has("mix"));
+    t.click("mix");
+    t.until("the mix", |t| t.rt.state.queue.as_ref().is_some_and(|q| q.items.len() == 12));
+    t.click("rail-page-home");
+    t.until("home", |t| t.has("play"));
+    t.click("play");
+    t.until("the film", |t| t.has("player") && !t.has("music-bar"));
+}
+
+#[test]
 fn chapters_can_be_picked_and_stepped_through() {
     let mut t = Test::home();
     t.play_next_up();

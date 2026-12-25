@@ -217,6 +217,71 @@ impl Client {
         Ok(self.get::<ItemPage>("Items", &query).await?.items)
     }
 
+    // ---- Music ----
+
+    pub async fn album_artists(&self, library: &str) -> Result<Vec<Item>, ApiError> {
+        let query = [("userId", self.user()?), ("parentId", library), ("sortBy", "SortName"), ("fields", "SortName")];
+        Ok(self.get::<ItemPage>("Artists/AlbumArtists", &query).await?.items)
+    }
+
+    /// An album's songs, disc after disc.
+    pub async fn songs_of(&self, album: &str) -> Result<Vec<Item>, ApiError> {
+        let query = [
+            ("userId", self.user()?),
+            ("parentId", album),
+            ("includeItemTypes", "Audio"),
+            ("recursive", "true"),
+            ("sortBy", "ParentIndexNumber,IndexNumber,SortName"),
+            ("fields", LIST_FIELDS),
+        ];
+        Ok(self.get::<ItemPage>("Items", &query).await?.items)
+    }
+
+    /// An artist's albums, newest first.
+    pub async fn albums_by(&self, artist: &str) -> Result<Vec<Item>, ApiError> {
+        let query = [
+            ("userId", self.user()?),
+            ("albumArtistIds", artist),
+            ("includeItemTypes", "MusicAlbum"),
+            ("recursive", "true"),
+            ("sortBy", "ProductionYear,SortName"),
+            ("sortOrder", "Descending"),
+            ("fields", LIST_FIELDS),
+        ];
+        Ok(self.get::<ItemPage>("Items", &query).await?.items)
+    }
+
+    pub async fn songs_by(&self, artist: &str, limit: usize) -> Result<Vec<Item>, ApiError> {
+        let limit = limit.to_string();
+        let query = [
+            ("userId", self.user()?),
+            ("artistIds", artist),
+            ("includeItemTypes", "Audio"),
+            ("recursive", "true"),
+            ("limit", &*limit),
+            ("sortBy", "Album,ParentIndexNumber,IndexNumber"),
+            ("fields", LIST_FIELDS),
+        ];
+        Ok(self.get::<ItemPage>("Items", &query).await?.items)
+    }
+
+    /// Songs that go well with a song, an album or an artist, as the server sees it.
+    pub async fn mix(&self, id: &str, limit: usize) -> Result<Vec<Item>, ApiError> {
+        let limit = limit.to_string();
+        let query = [("userId", self.user()?), ("limit", &*limit), ("fields", LIST_FIELDS)];
+        Ok(self.get::<ItemPage>(&format!("Items/{id}/InstantMix"), &query).await?.items)
+    }
+
+    pub async fn lyrics(&self, song: &str) -> Result<crate::Lyrics, ApiError> {
+        self.get(&format!("Audio/{song}/Lyrics"), &[]).await
+    }
+
+    pub async fn search_artists(&self, text: &str, limit: usize) -> Result<Vec<Item>, ApiError> {
+        let limit = limit.to_string();
+        let query = [("userId", self.user()?), ("searchTerm", text), ("limit", &*limit)];
+        Ok(self.get::<ItemPage>("Artists", &query).await?.items)
+    }
+
     // ---- Playlists ----
 
     pub async fn playlists(&self) -> Result<Vec<Item>, ApiError> {
@@ -414,6 +479,9 @@ impl Client {
                 "TranscodingProfiles": [{
                     "Type": "Video", "Protocol": "hls", "Container": "ts", "Context": "Streaming",
                     "VideoCodec": "h264,hevc", "AudioCodec": "aac,ac3,eac3", "MaxAudioChannels": "8"
+                }, {
+                    "Type": "Audio", "Protocol": "hls", "Container": "ts", "Context": "Streaming",
+                    "AudioCodec": "aac", "MaxAudioChannels": "2"
                 }],
                 "SubtitleProfiles": subtitles,
             },
@@ -437,8 +505,9 @@ impl Client {
     }
 
     /// The original file, byte for byte. Authorised by header.
-    pub fn direct_url(&self, id: &str, source: &MediaSource, session: Option<&str>) -> Result<Url, ApiError> {
-        let mut url = self.url(&format!("Videos/{id}/stream"))?;
+    pub fn direct_url(&self, item: &Item, source: &MediaSource, session: Option<&str>) -> Result<Url, ApiError> {
+        let kind = if item.kind == crate::ItemKind::Audio { "Audio" } else { "Videos" };
+        let mut url = self.url(&format!("{kind}/{}/stream", item.id))?;
         let mut q = url.query_pairs_mut();
         q.append_pair("static", "true").append_pair("mediaSourceId", &source.id);
         if let Some(session) = session {
@@ -564,7 +633,7 @@ mod tests {
     fn the_token_never_enters_a_url_or_leaves_for_another_host() {
         let c = client("http://h:8096").signed_in("u", "secret-token");
         let source = MediaSource { id: "s".into(), ..Default::default() };
-        assert!(!c.direct_url("i", &source, Some("p")).unwrap().as_str().contains("secret-token"));
+        assert!(!c.direct_url(&crate::Item::default(), &source, Some("p")).unwrap().as_str().contains("secret-token"));
         assert!(c.resolve("/videos/1/master.m3u8?x=1").is_ok());
         assert!(c.resolve("http://elsewhere.example/sub.srt").is_err());
     }

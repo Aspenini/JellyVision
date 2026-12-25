@@ -119,6 +119,8 @@ impl MpvPlayer {
             ("network-timeout", "20"),
             ("sub-auto", "no"),
             ("audio-file-auto", "no"),
+            // A cover inside a song isn't a video.
+            ("audio-display", "no"),
             ("volume-max", "150"),
             // Media normally comes through the app itself; anything else gets no benefit of the doubt.
             ("tls-verify", "yes"),

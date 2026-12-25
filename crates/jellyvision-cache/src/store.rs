@@ -58,6 +58,18 @@ pub struct Card {
     pub played: bool,
     pub unplayed: Option<i32>,
     pub progress: f32,
+    /// Only songs and albums have one.
+    pub music: Option<Box<Music>>,
+}
+
+/// What a line about a song or an album says besides its name.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Music {
+    pub artist: String,
+    pub album: Option<String>,
+    pub album_id: Option<String>,
+    pub album_cover: Option<String>,
+    pub ticks: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -81,9 +93,35 @@ pub enum Filter {
     Favorites,
 }
 
+/// A music library has three things to look through; every other only its titles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Part {
+    #[default]
+    Titles,
+    Artists,
+    Songs,
+}
+
+impl Part {
+    fn kinds(self) -> &'static str {
+        match self {
+            // Episodes and seasons live in the same table but belong to their series' page.
+            Self::Titles => "kind NOT IN ('Season', 'Episode', 'Audio')",
+            Self::Artists => "kind = 'MusicArtist'",
+            Self::Songs => "kind = 'Audio'",
+        }
+    }
+}
+
+/// The name an own list of a library's artists goes by: the server doesn't count them as items.
+pub fn artists_of(library: &str) -> String {
+    format!("{library}/artists")
+}
+
 /// What of a library to show, and in what order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct View {
+    pub part: Part,
     pub sort: Sort,
     /// The other way round than usual, which is A to Z, and newest, best and longest first.
     pub reversed: bool,
@@ -101,9 +139,6 @@ pub struct Facets {
     pub decades: Vec<i32>,
     pub age_ratings: Vec<String>,
 }
-
-// Episodes and seasons live in the same table but belong to their series' page.
-const TITLES: &str = "library = ?1 AND kind NOT IN ('Season', 'Episode')";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncState {
@@ -294,6 +329,8 @@ impl Store {
             Sort::Rating => ("rating", true),
             Sort::Length => ("json_extract(json, '$.RunTimeTicks')", true),
         };
+        let kinds = view.part.kinds();
+        let library = if view.part == Part::Artists { artists_of(library) } else { library.to_owned() };
         let direction = if down != view.reversed { "DESC" } else { "ASC" };
         let only = match view.filter {
             Filter::All => "",
@@ -304,7 +341,7 @@ impl Store {
         };
         // Those that don't say go last, whichever way it is sorted.
         let sql = format!(
-            "SELECT {CARD} FROM items WHERE {TITLES} {only}
+            "SELECT {CARD} FROM items WHERE library = ?1 AND {kinds} {only}
              AND (?2 IS NULL OR EXISTS (SELECT 1 FROM json_each(items.json, '$.Genres') WHERE value = ?2))
              AND (?3 IS NULL OR year BETWEEN ?3 AND ?3 + 9)
              AND (?4 IS NULL OR json_extract(json, '$.OfficialRating') = ?4)
@@ -321,12 +358,13 @@ impl Store {
             db.prepare_cached(sql)?.query_map([library], |r| r.get(0))?.collect()
         }
         let db = self.reader();
+        let titles = format!("library = ?1 AND {}", Part::Titles.kinds());
         let of_titles = |what: &str, order: &str| {
-            format!("SELECT DISTINCT {what} AS x FROM items WHERE {TITLES} AND x IS NOT NULL ORDER BY x {order}")
+            format!("SELECT DISTINCT {what} AS x FROM items WHERE {titles} AND x IS NOT NULL ORDER BY x {order}")
         };
         let genres = format!(
             "SELECT DISTINCT genre.value AS x FROM items, json_each(items.json, '$.Genres') AS genre
-             WHERE {TITLES} ORDER BY x"
+             WHERE {titles} ORDER BY x"
         );
         Ok(Facets {
             genres: all(&db, &genres, library)?,
@@ -482,16 +520,41 @@ impl Store {
 }
 
 const CARD: &str = "id, name, year, kind, json ->> '$.ImageTags.Primary', favorite, played,
-    json ->> '$.UserData.UnplayedItemCount', json ->> '$.UserData.PlayedPercentage'";
+    json ->> '$.UserData.UnplayedItemCount', json ->> '$.UserData.PlayedPercentage',
+    CASE WHEN kind IN ('Audio', 'MusicAlbum') THEN json ->> '$.Artists' END,
+    CASE WHEN kind IN ('Audio', 'MusicAlbum') THEN json ->> '$.AlbumArtist' END,
+    CASE WHEN kind = 'Audio' THEN json ->> '$.Album' END,
+    CASE WHEN kind = 'Audio' THEN json ->> '$.AlbumId' END,
+    CASE WHEN kind = 'Audio' THEN json ->> '$.AlbumPrimaryImageTag' END,
+    CASE WHEN kind IN ('Audio', 'MusicAlbum') THEN json ->> '$.RunTimeTicks' END";
 
 fn card(r: &Row<'_>) -> rusqlite::Result<Card> {
     let played = r.get(6)?;
     let percent: Option<f64> = r.get(8)?;
+    let kind = ItemKind::parse(r.get_ref(3)?.as_str()?);
+    let music = matches!(kind, ItemKind::Audio | ItemKind::MusicAlbum).then(|| -> rusqlite::Result<_> {
+        let artists: Option<String> = r.get(9)?;
+        let artists: Vec<String> = artists.and_then(|a| serde_json::from_str(&a).ok()).unwrap_or_default();
+        let of_album: Option<String> = r.get(10)?;
+        // An album goes under one name; a song says everybody who is on it.
+        let artist = match of_album {
+            Some(artist) if kind == ItemKind::MusicAlbum || artists.is_empty() => artist,
+            _ => artists.join(", "),
+        };
+        Ok(Box::new(Music {
+            artist,
+            album: r.get(11)?,
+            album_id: r.get(12)?,
+            album_cover: r.get(13)?,
+            ticks: r.get(14)?,
+        }))
+    });
     Ok(Card {
         id: r.get(0)?,
         name: r.get(1)?,
         year: r.get(2)?,
-        kind: ItemKind::parse(r.get_ref(3)?.as_str()?),
+        kind,
+        music: music.transpose()?,
         poster: r.get(4)?,
         favorite: r.get(5)?,
         played,

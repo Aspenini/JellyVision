@@ -6,7 +6,7 @@ use crate::theme::{Theme, theme};
 use crate::video::Video;
 use crate::watch::Watching;
 use jellyvision_core::{
-    Account, Card, Command, Config, Detail, Engine, Event, Facets, HomeRow, ImageRef, Item, ItemKind, Network,
+    Account, Card, Command, Config, Detail, Engine, Event, Facets, Gather, HomeRow, ImageRef, Item, ItemKind, Network,
     Password, SignInError, View, api::UserData,
 };
 use jellyvision_player::{Device, Preferences};
@@ -113,6 +113,12 @@ pub struct Ui {
     pub(crate) watching: Option<Watching>,
     /// Several things to play. Without one, an episode is still followed by the next.
     pub(crate) queue: Option<Queue>,
+    /// The page about the music is open.
+    pub(crate) listening: bool,
+    /// It shows the words rather than the queue, for songs that have them.
+    pub(crate) words: bool,
+    /// Songs asked for to play, and whether in any order.
+    pub(crate) gathering: Option<(Gather, bool)>,
     /// The picture for the system's media controls.
     pub(crate) cover: Option<Cover>,
     /// When a media key last did something, by whichever way it came.
@@ -165,6 +171,9 @@ impl Ui {
             results: None,
             watching: None,
             queue: None,
+            listening: false,
+            words: true,
+            gathering: None,
             cover: None,
             media_key: None,
             full: Cell::new(false),
@@ -193,7 +202,7 @@ impl Ui {
         changed |= self.follow_playback(tx);
         self.fit_screen();
         changed |= self.follow_system_controls(tx);
-        if self.watching.is_none()
+        if !self.player_in_front()
             && *self.page() == Page::Settings
             && let Ok(Some(status)) = self.video.status()
             && status.devices != self.devices
@@ -254,6 +263,7 @@ impl Ui {
                 self.home = None;
                 self.spotlight = Spotlight::default();
                 self.shelf = None;
+                self.views.clear();
                 self.detail = None;
                 self.results = None;
                 self.scrolls.borrow_mut().clear();
@@ -284,7 +294,7 @@ impl Ui {
                     self.season = first_season(&detail);
                     // With nothing to play, a remote starts from here; unless it came back to
                     // where it had been.
-                    let gathers = matches!(detail.item.kind, ItemKind::BoxSet | ItemKind::Person);
+                    let gathers = crate::pages::gathers(detail.item.kind);
                     if gathers && self.pages.last().is_some_and(|p| p.1.is_none()) {
                         tx.focus_when_shown("favorite", tx.focus_visible());
                     }
@@ -321,6 +331,20 @@ impl Ui {
                 self.art.dropped(&image);
             }
             Event::UserData { id, data } => self.update_marks(&id, &data),
+            Event::Gathered { what, items } => {
+                let asked = self.gathering.take_if(|g| g.0 == what);
+                let Some((_, shuffle)) = asked else { return false };
+                if items.is_empty() {
+                    self.say("There are no songs to play.".into());
+                } else {
+                    self.play_all(items, 0, shuffle, tx);
+                }
+            }
+            Event::Lyrics { song, lines } => {
+                let Some(w) = self.watching.as_mut().filter(|w| w.id == song) else { return false };
+                let seconds = jellyvision_core::api::ticks_to_seconds;
+                w.lyrics = lines.into_iter().map(|l| (l.start.map(seconds), l.text)).collect();
+            }
             Event::Playlists(all) => self.playlists_known(all),
             Event::AddedTo(name) => self.say(format!("Added to {name}")),
             Event::PlaylistItems { id, items } => match &mut self.detail {
@@ -362,6 +386,12 @@ impl Ui {
             d.episodes.iter_mut().chain(&mut d.similar).chain(&mut d.seasons).chain(titles).for_each(set);
         }
         self.spotlight.shown.iter_mut().for_each(set);
+        self.queue.iter_mut().flat_map(|q| &mut q.items).for_each(set);
+        if let Some(playback) = self.watching.as_mut().and_then(|w| w.playback.as_mut())
+            && playback.item.id == id
+        {
+            set(&mut Arc::make_mut(playback).item);
+        }
         if let Some(r) = &mut self.results {
             r.items.iter_mut().for_each(set);
         }
@@ -467,6 +497,12 @@ impl Ui {
         self.engine.send(Command::Library { id, view });
     }
 
+    /// Plays songs the page doesn't have, once the server has named them.
+    pub(crate) fn gather(&mut self, what: Gather, shuffle: bool) {
+        self.gathering = Some((what.clone(), shuffle));
+        self.engine.send(Command::Gather(what));
+    }
+
     pub(crate) fn search_changed(&mut self) {
         let query = self.query.text.trim().to_owned();
         if query.is_empty() {
@@ -567,10 +603,16 @@ impl Ui {
     // ---- Keys no control wanted ----
 
     pub(crate) fn on_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.watching.is_some() {
+        if self.player_in_front() {
             return self.on_player_key(event, tx);
         }
         match &event.key {
+            // Music goes on below the pages, and these are the keys that still mean it.
+            Key::Media(_) if self.watching.is_some() => self.on_player_key(event, tx),
+            Key::Text(t) if t == " " && !tx.text_focused() && self.watching.is_some() => {
+                self.toggle_pause(tx);
+                true
+            }
             Key::Escape | Key::BrowserBack => self.stage == Stage::Browsing && self.back(tx),
             Key::Backspace if !tx.text_focused() => self.stage == Stage::Browsing && self.back(tx),
             Key::Function(11) => {

@@ -65,15 +65,17 @@ impl Ui {
                 Cover { image, file: None }
             });
         }
+        let music = item.kind == ItemKind::Audio;
         Some(Now {
             title: item.name.clone(),
+            music,
+            album: item.album.clone().unwrap_or_default(),
             subtitle: subtitle(item),
             picture: self.cover.as_ref().and_then(|c| c.file.clone()),
             paused: w.status.paused || w.status.phase != Phase::Playing,
             time: w.status.time,
             duration: w.duration(),
             has_next: self.next_item().is_some(),
-            ..Now::default()
         })
     }
 }
@@ -84,6 +86,7 @@ fn subtitle(item: &Item) -> String {
             let parts = [item.series_name.clone(), format::episode_number(item)];
             parts.into_iter().flatten().collect::<Vec<_>>().join("  ")
         }
+        ItemKind::Audio => format::artists(item),
         _ => item.production_year.map(|y| y.to_string()).unwrap_or_default(),
     }
 }

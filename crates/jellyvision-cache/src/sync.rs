@@ -23,6 +23,7 @@ pub fn kinds_for(collection_type: Option<&str>) -> Option<&'static str> {
         Some("playlists") => Some("Playlist"),
         Some("homevideos") => Some("Video"),
         Some("musicvideos") => Some("MusicVideo"),
+        Some("music") => Some("MusicAlbum,Audio"),
         None => Some("Movie,Series,Video"),
         _ => None,
     }
@@ -85,10 +86,34 @@ pub async fn library(
         changed |= reconcile(store, client, &id, kinds).await?;
         progress();
     }
+    if library.collection_type.as_deref() == Some("music") {
+        changed |= artists(store, client, &id, changed).await?;
+        progress();
+    }
     let cursor = if state.complete { started } else { state.cursor.unwrap_or(started) };
     let done = SyncState { cursor: Some(cursor), loaded: total, complete: true };
     blocking(store, move |s| s.set_sync_state(&id, &done)).await?;
     Ok(changed)
+}
+
+/// The server has no list of what changed among artists, so they come whole, but only when
+/// something in the library did.
+async fn artists(store: &Arc<Store>, client: &Client, library: &str, changed: bool) -> Result<bool, CacheError> {
+    let name = crate::artists_of(library);
+    let known = {
+        let name = name.clone();
+        blocking(store, move |s| s.count(&name)).await?
+    };
+    if known > 0 && !changed {
+        return Ok(false);
+    }
+    let all = client.album_artists(library).await?;
+    blocking(store, move |s| {
+        s.put(&all, Some(&name))?;
+        s.retain(&name, &all.into_iter().map(|a| a.id).collect::<Vec<_>>())
+    })
+    .await?;
+    Ok(true)
 }
 
 fn query<'a>(library: &'a str, kinds: &'a str) -> ItemQuery<'a> {

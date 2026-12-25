@@ -3,8 +3,8 @@ use crate::relay::{Address, Relay};
 use crate::{Account, Config, Dirs, Quality, SecretStore};
 use bytes::Bytes;
 use jellyvision_api::{
-    ApiError, AuthResult, Client, Device, ImageRef, Item, ItemKind, MediaSegment, MediaSource, MediaStream, PlayMethod,
-    PlaybackReport, Streams, UserData, normalize_server_url, seconds_to_ticks,
+    ApiError, AuthResult, Client, Device, ImageRef, Item, ItemKind, LyricLine, MediaSegment, MediaSource, MediaStream,
+    PlayMethod, PlaybackReport, Streams, UserData, normalize_server_url, seconds_to_ticks,
 };
 use jellyvision_cache::{Artwork, CacheError, Card, Facets, PendingMark, Store, View, sync};
 use std::collections::HashSet;
@@ -17,6 +17,9 @@ use tokio::task::{JoinHandle, JoinSet};
 /// Pictures downloaded at once. More only makes each one slower.
 const DOWNLOADS: usize = 6;
 const ROW: usize = 24;
+/// Songs to play in one go: a day or two of them.
+const GATHER: usize = 1000;
+const MIX: usize = 200;
 /// How long typing has to rest before the server is asked to search too.
 const PAUSE: Duration = Duration::from_millis(250);
 /// How often a library is checked for changes while the app stays open.
@@ -54,6 +57,10 @@ pub enum Command {
         transcode: bool,
         want: Want,
     },
+    /// Asks for [`Event::Gathered`].
+    Gather(Gather),
+    /// Asks for [`Event::Lyrics`] of a song.
+    Lyrics(String),
     /// Asks for [`Event::Playlists`].
     Playlists,
     AddToPlaylist {
@@ -73,6 +80,15 @@ pub enum Command {
     SaveConfig(Box<Config>),
     /// Drops the sender once the settings and playback reports sent before this are through.
     Flush(mpsc::Sender<()>),
+}
+
+/// Songs to play that no page has at hand. Each names an item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Gather {
+    /// Everything by an artist.
+    By(String),
+    /// Songs that go well with it.
+    Mix(String),
 }
 
 /// Where to add something.
@@ -268,6 +284,15 @@ pub enum Event {
         id: String,
         data: UserData,
     },
+    Gathered {
+        what: Gather,
+        items: Vec<Item>,
+    },
+    /// Empty when the song has none.
+    Lyrics {
+        song: String,
+        lines: Vec<LyricLine>,
+    },
     Playlists(Vec<Item>),
     /// Something was added to the playlist of this name.
     AddedTo(String),
@@ -422,6 +447,7 @@ struct Session {
     detail: Slot,
     search: Slot,
     play: Slot,
+    lyrics: Slot,
     reports: UnboundedSender<Due>,
     edits: UnboundedSender<(String, PlaylistEdit)>,
     _sync: Slot,
@@ -543,6 +569,7 @@ impl Core {
             detail: Slot::default(),
             search: Slot::default(),
             play: Slot::default(),
+            lyrics: Slot::default(),
             reports,
             edits,
             _sync: sync,
@@ -746,6 +773,20 @@ impl Session {
             // Only fails if the task sending them panicked, and then there is nothing left to do.
             Command::Report(tick) => drop(self.reports.send(Due::Tick(tick))),
             Command::Flush(done) => drop(self.reports.send(Due::Flush(done))),
+            Command::Gather(what) => self.play.run(async move {
+                let found = match &what {
+                    Gather::By(artist) => shared.client.songs_by(artist, GATHER).await,
+                    Gather::Mix(id) => shared.client.mix(id, MIX).await,
+                };
+                if let Some(items) = shared.heard(found) {
+                    shared.out.send(Event::Gathered { what, items });
+                }
+            }),
+            Command::Lyrics(song) => self.lyrics.run(async move {
+                // Most songs have none, which the server answers with "not found".
+                let lines = shared.client.lyrics(&song).await.map(|l| l.lyrics).unwrap_or_default();
+                shared.out.send(Event::Lyrics { song, lines });
+            }),
             Command::Playlists => {
                 drop(tokio::spawn(async move {
                     if let Some(all) = shared.heard(shared.client.playlists().await) {
@@ -940,6 +981,8 @@ impl Shared {
                 ItemKind::BoxSet => Some(self.client.collection(&id).await),
                 ItemKind::Person => Some(self.client.titles_with(&id).await),
                 ItemKind::Playlist => Some(self.client.playlist(&id).await),
+                ItemKind::MusicAlbum => Some(self.client.songs_of(&id).await),
+                ItemKind::MusicArtist => Some(self.client.albums_by(&id).await),
                 _ => None,
             }
         };
@@ -1020,14 +1063,16 @@ impl Shared {
         self.out.send(Event::SearchResults { query: query.clone(), items: items.clone(), searching: true });
         // The next letter cancels this, so the server only hears of pauses.
         tokio::time::sleep(PAUSE).await;
-        let (titles, episodes, people) = tokio::join!(
-            self.client.search(&query, "Movie,Series,BoxSet,Video,MusicVideo", 60),
+        let (titles, songs, episodes, artists, people) = tokio::join!(
+            self.client.search(&query, "Movie,Series,BoxSet,Video,MusicVideo,MusicAlbum,Playlist", 60),
+            self.client.search(&query, "Audio", 40),
             self.client.search(&query, "Episode", 40),
+            self.client.search_artists(&query, 20),
             self.client.search_people(&query, 20),
         );
         // Added at the end, so nothing moves from under the user's finger.
         let mut known: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
-        for found in [titles, episodes, people] {
+        for found in [titles, songs, episodes, artists, people] {
             items.extend(self.heard(found).into_iter().flatten().filter(|i| known.insert(i.id.clone())));
         }
         self.out.send(Event::SearchResults { query, items, searching: false });
@@ -1163,7 +1208,7 @@ impl Shared {
         }
         let (url, method) = match &source.transcoding_url {
             Some(url) if converted => (self.client.resolve(url)?, PlayMethod::Transcode),
-            _ => (self.client.direct_url(id, &source, info.play_session_id.as_deref())?, PlayMethod::DirectPlay),
+            _ => (self.client.direct_url(&item, &source, info.play_session_id.as_deref())?, PlayMethod::DirectPlay),
         };
         let of = |kind: &'static str| source.media_streams.iter().filter(move |s| s.kind == kind);
         // Playing the original, the player finds those inside it by itself, and only has to be told
@@ -1369,7 +1414,10 @@ impl Drop for Session {
 }
 
 fn shows_latest(view: &Item) -> bool {
-    matches!(view.collection_type.as_deref(), Some("movies" | "tvshows" | "homevideos" | "musicvideos") | None)
+    matches!(
+        view.collection_type.as_deref(),
+        Some("movies" | "tvshows" | "homevideos" | "musicvideos" | "music") | None
+    )
 }
 
 fn title_of(s: &MediaStream) -> String {

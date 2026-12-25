@@ -22,13 +22,15 @@ pub(crate) struct Room {
     /// Width of the rail, zero where it lies along the bottom instead.
     pub rail: f32,
     pub gutter: f32,
+    /// Height of the bar for music, zero without any.
+    pub bar: f32,
 }
 
 impl Room {
     pub fn new((w, h): (f32, f32)) -> Self {
         let rail = if w < 720.0 { 0.0 } else { 92.0 };
         let gutter = if w < 720.0 { 20.0 } else { (w * 0.03).clamp(28.0, 72.0) };
-        Self { w, h, rail, gutter }
+        Self { w, h, rail, gutter, bar: 0.0 }
     }
 
     pub fn narrow(self) -> bool {
@@ -46,7 +48,8 @@ impl Room {
 
     /// Room to leave under a page's last line.
     pub fn foot(self) -> f32 {
-        if self.narrow() { 96.0 } else { 56.0 }
+        let (plain, under_bar) = if self.narrow() { (96.0_f32, 84.0) } else { (56.0, 12.0) };
+        if self.bar > 0.0 { self.bar + under_bar } else { plain }
     }
 
     pub fn poster(self) -> f32 {
@@ -81,10 +84,16 @@ pub(crate) fn picture(s: &Ui, image: Option<&ImageRef>, w: f32, h: f32, kind: It
     }
 }
 
+/// How high a cover is: those of music and of playlists are square.
+pub(crate) fn cover_height(kind: ItemKind, w: f32) -> f32 {
+    if kind.is_music() || kind == ItemKind::Playlist { w } else { (w * 1.5).round() }
+}
+
 fn kind_icon(kind: ItemKind) -> &'static Icon {
     match kind {
         ItemKind::Series | ItemKind::Season | ItemKind::Episode => &SERIES,
-        ItemKind::Person => &PERSON,
+        ItemKind::Person | ItemKind::MusicArtist => &PERSON,
+        ItemKind::MusicAlbum | ItemKind::Audio => &MUSIC,
         ItemKind::Playlist => &PLAYLIST,
         ItemKind::Movie | ItemKind::Video | ItemKind::MusicVideo => &FILM,
         _ => &FOLDER,
@@ -108,6 +117,7 @@ impl<'a> Tile<'a> {
     pub fn poster(s: &Ui, item: &'a Item, w: f32) -> Self {
         let detail = match item.kind {
             ItemKind::Episode => format::episode_number(item).unwrap_or_default(),
+            ItemKind::MusicAlbum | ItemKind::Audio => format::artists(item),
             _ => item.production_year.map(|y| y.to_string()).unwrap_or_default(),
         };
         Self::new(item, art::poster_of(item, w * s.density.get()), format::title(item), detail.into())
@@ -139,11 +149,14 @@ impl<'a> Tile<'a> {
             image: art::poster(&card.id, card.poster.as_deref(), w * s.density.get()),
             kind: card.kind,
             title: &card.name,
-            detail: card.year.map(|y| y.to_string()).unwrap_or_default().into(),
+            detail: match &card.music {
+                Some(music) => music.artist.as_str().into(),
+                None => card.year.map(|y| y.to_string()).unwrap_or_default().into(),
+            },
             progress: card.progress,
-            played: card.played,
+            played: card.played && !card.kind.is_music(),
             favorite: card.favorite,
-            unplayed: card.unplayed,
+            unplayed: card.unplayed.filter(|_| !card.kind.is_music()),
             current: false,
         }
     }
@@ -155,9 +168,10 @@ impl<'a> Tile<'a> {
             title,
             detail,
             progress: item.progress(),
-            played: item.user_data.played,
+            // Having heard a song once says little.
+            played: item.user_data.played && !item.kind.is_music(),
             favorite: item.user_data.is_favorite,
-            unplayed: item.user_data.unplayed_item_count,
+            unplayed: item.user_data.unplayed_item_count.filter(|_| !item.kind.is_music()),
             current: false,
         }
     }

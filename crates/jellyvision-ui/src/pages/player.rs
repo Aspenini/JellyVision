@@ -2,7 +2,7 @@ use crate::art;
 use crate::format;
 use crate::icons::*;
 use crate::parts::Room;
-use crate::queue::Repeat;
+use crate::queue::{Queue, Repeat};
 use crate::state::Ui;
 use crate::theme::font;
 use crate::watch::{Menu, Pick, Watching};
@@ -14,7 +14,7 @@ use std::f32::consts::PI;
 const SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 
 /// The player is dark whatever the theme: it belongs to the film.
-fn white(alpha: f32) -> Color {
+pub(super) fn white(alpha: f32) -> Color {
     Color::srgb(0xFFFFFF).alpha(alpha)
 }
 
@@ -90,7 +90,7 @@ fn pill(key: &str, glyph: &'static Icon, label: String) -> El {
         .child(text(label).font(font::BUTTON).color(Color::srgb(0)).truncate())
 }
 
-fn control(key: &str, glyph: &'static Icon, label: &str, size: f32) -> El {
+pub(super) fn control(key: &str, glyph: &'static Icon, label: &str, size: f32) -> El {
     row()
         .key(key.to_owned())
         .role("button")
@@ -289,7 +289,7 @@ fn preview(s: &Ui, w: &Watching, width: f32, compact: bool) -> Option<El> {
     )
 }
 
-fn scrub(s: &Ui, w: &Watching, width: f32, compact: bool) -> El {
+pub(super) fn scrub(s: &Ui, w: &Watching, width: f32, compact: bool) -> El {
     let (time, duration) = (w.time(), w.duration());
     let part = |t: f64| if duration > 0.0 { (t / duration) as f32 } else { 0.0 };
     let gaps = w.chapters().into_iter().map(|(at, _)| part(at)).filter(|p| *p > 0.0 && *p < 1.0).map(|p| {
@@ -342,7 +342,7 @@ fn scrub(s: &Ui, w: &Watching, width: f32, compact: bool) -> El {
     })
 }
 
-fn volume(s: &Ui, w: &Watching) -> El {
+pub(super) fn volume(s: &Ui, w: &Watching) -> El {
     let level = if w.status.muted { 0.0 } else { s.config.volume };
     row()
         .gap(6.0)
@@ -414,25 +414,73 @@ fn stepper(key: &str, name: &str, seconds: f64, step: fn(&mut Ui, f64)) -> El {
         .child(press("more", "+", format!("{name}: later"), 1.0))
 }
 
-fn menu(s: &Ui, w: &Watching, which: Menu, room: Room) -> El {
-    let line = |key: String, label: String, on: bool| {
-        row()
-            .key(if on { "menu-chosen".to_owned() } else { key })
-            .role("menuitemradio")
-            .checked(on)
-            .label(label.clone())
-            .h(44.0)
-            .px(14.0)
-            .gap(12.0)
-            .items_center()
-            .radius(10.0)
-            .hover(white(0.1))
-            .focusable(true)
-            .focus_ring(2.5, -2.0, white(0.95))
-            .cursor(Cursor::Pointer)
-            .child(if on { icon(&CHECK, 18.0).color(white(1.0)) } else { el().size(18.0, 18.0) })
-            .child(text(label).font(font::CARD).color(white(if on { 1.0 } else { 0.82 })).truncate())
+fn line(key: String, label: String, on: bool) -> El {
+    row()
+        .key(if on { "menu-chosen".to_owned() } else { key })
+        .role("menuitemradio")
+        .checked(on)
+        .label(label.clone())
+        .h(44.0)
+        .px(14.0)
+        .gap(12.0)
+        .items_center()
+        .radius(10.0)
+        .hover(white(0.1))
+        .focusable(true)
+        .focus_ring(2.5, -2.0, white(0.95))
+        .cursor(Cursor::Pointer)
+        .child(if on { icon(&CHECK, 18.0).color(white(1.0)) } else { el().size(18.0, 18.0) })
+        .child(text(label).font(font::CARD).color(white(if on { 1.0 } else { 0.82 })).truncate())
+}
+
+/// How far along the queue is, and what order it goes in.
+pub(super) fn queue_head(q: &Queue) -> El {
+    let (glyph, repeat) = match q.repeat {
+        Repeat::Off => (&REPEAT, "Repeat: off"),
+        Repeat::All => (&REPEAT, "Repeat: all"),
+        Repeat::One => (&REPEAT_ONE, "Repeat: this one"),
     };
+    let lit = |button: El, on: bool| if on { button.fill(white(0.24)) } else { button };
+    row()
+        .h(50.0)
+        .pl(14.0)
+        .pr(4.0)
+        .gap(6.0)
+        .items_center()
+        .child(text(format!("{} of {}", q.at + 1, q.items.len())).font(font::META).color(white(0.72)).grow(1.0))
+        .child(lit(control("queue-shuffle", &SHUFFLE, "Shuffle", 40.0), q.is_shuffled()).on_press(Ui::toggle_shuffle))
+        .child(lit(control("queue-repeat", glyph, repeat, 40.0), q.repeat != Repeat::Off).on_press(Ui::cycle_repeat))
+}
+
+/// The queue around the present one: nobody scrolls through a thousand here.
+pub(super) fn queue_lines(q: &Queue) -> Vec<El> {
+    let from = q.at.saturating_sub(20);
+    let around = q.items.iter().enumerate().skip(from).take(120).map(|(n, item)| {
+        let name = match (format::episode_number(item).filter(|_| item.kind == ItemKind::Episode), item.kind) {
+            (Some(number), _) => format!("{}  {number}", format::title(item)),
+            (None, ItemKind::Audio) => format!("{}  ·  {}", item.name, format::artists(item)),
+            _ => item.name.clone(),
+        };
+        let now = n == q.at;
+        let pick =
+            line(format!("queue-{n}"), name, now).grow(1.0).min_w(0.0).on_press(move |s: &mut Ui, tx: &mut Tx| {
+                if s.queue.as_ref().is_some_and(|q| q.at != n) {
+                    s.jump_to(n, false, tx);
+                }
+            });
+        let out = control(&format!("queue-out-{n}"), &CLOSE, "Take out of the queue", 38.0);
+        row().h(44.0).items_center().child(pick).children((!now).then(|| {
+            out.on_press(move |s: &mut Ui| {
+                if let Some(q) = &mut s.queue {
+                    q.remove(n);
+                }
+            })
+        }))
+    });
+    around.collect()
+}
+
+fn menu(s: &Ui, w: &Watching, which: Menu, room: Room) -> El {
     let tracks = |kind: TrackKind| {
         w.choices(kind).into_iter().map(move |c| {
             let key = match c.pick {
@@ -469,53 +517,10 @@ fn menu(s: &Ui, w: &Watching, which: Menu, room: Room) -> El {
             });
             each.collect()
         }
-        Menu::Queue => {
-            let Some(q) = &s.queue else { return el() };
-            let (glyph, repeat) = match q.repeat {
-                Repeat::Off => (&REPEAT, "Repeat: off"),
-                Repeat::All => (&REPEAT, "Repeat: all"),
-                Repeat::One => (&REPEAT_ONE, "Repeat: this one"),
-            };
-            let lit = |button: El, on: bool| if on { button.fill(white(0.24)) } else { button };
-            let mixed = q.is_shuffled();
-            let head = row()
-                .h(50.0)
-                .pl(14.0)
-                .pr(4.0)
-                .gap(6.0)
-                .items_center()
-                .child(text(format!("{} of {}", q.at + 1, q.items.len())).font(font::META).color(white(0.72)).grow(1.0))
-                .child(lit(control("queue-shuffle", &SHUFFLE, "Shuffle", 40.0), mixed).on_press(Ui::toggle_shuffle))
-                .child(
-                    lit(control("queue-repeat", glyph, repeat, 40.0), q.repeat != Repeat::Off)
-                        .on_press(Ui::cycle_repeat),
-                );
-            // The ones around the present one: nobody scrolls through a thousand here.
-            let from = q.at.saturating_sub(20);
-            let around = q.items.iter().enumerate().skip(from).take(120).map(|(n, item)| {
-                let name = match format::episode_number(item) {
-                    Some(number) => format!("{}  {number}", format::title(item)),
-                    None => item.name.clone(),
-                };
-                let now = n == q.at;
-                let pick = line(format!("queue-{n}"), name, now).grow(1.0).min_w(0.0).on_press(
-                    move |s: &mut Ui, tx: &mut Tx| {
-                        if s.queue.as_ref().is_some_and(|q| q.at != n) {
-                            s.jump_to(n, false, tx);
-                        }
-                    },
-                );
-                let out = control(&format!("queue-out-{n}"), &CLOSE, "Take out of the queue", 38.0);
-                row().h(44.0).items_center().child(pick).children((!now).then(|| {
-                    out.on_press(move |s: &mut Ui| {
-                        if let Some(q) = &mut s.queue {
-                            q.remove(n);
-                        }
-                    })
-                }))
-            });
-            std::iter::once(head).chain(around).collect()
-        }
+        Menu::Queue => match &s.queue {
+            Some(q) => std::iter::once(queue_head(q)).chain(queue_lines(q)).collect(),
+            None => return el(),
+        },
         Menu::Speed => SPEEDS
             .iter()
             .map(|&speed| {

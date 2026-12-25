@@ -50,9 +50,14 @@ pub enum ItemKind {
 }
 
 impl ItemKind {
-    /// Whether pressing Play on the item itself starts a video.
+    /// Music comes with square covers, and plays while something else is on screen.
+    pub fn is_music(self) -> bool {
+        matches!(self, Self::Audio | Self::MusicAlbum | Self::MusicArtist)
+    }
+
+    /// Whether pressing Play on the item itself starts something.
     pub fn is_playable(self) -> bool {
-        matches!(self, Self::Movie | Self::Episode | Self::Video | Self::Trailer | Self::MusicVideo)
+        matches!(self, Self::Movie | Self::Episode | Self::Video | Self::Trailer | Self::MusicVideo | Self::Audio)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -230,6 +235,15 @@ pub struct Item {
     pub user_data: UserData,
     #[serde(deserialize_with = "or_default")]
     pub chapters: Vec<Chapter>,
+    pub album: Option<String>,
+    pub album_id: Option<String>,
+    pub album_primary_image_tag: Option<String>,
+    pub album_artist: Option<String>,
+    #[serde(deserialize_with = "or_default")]
+    pub album_artists: Vec<Named>,
+    #[serde(deserialize_with = "or_default")]
+    pub artists: Vec<String>,
+    pub has_lyrics: Option<bool>,
     /// What it adds to another title: "Trailer", "BehindTheScenes", "DeletedScene" and such.
     pub extra_type: Option<String>,
     /// On other people's sites.
@@ -240,6 +254,31 @@ pub struct Item {
     /// Small pictures from all along the video, by media source and by width.
     #[serde(deserialize_with = "or_default")]
     pub trickplay: BTreeMap<String, BTreeMap<String, Trickplay>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Named {
+    #[serde(deserialize_with = "or_default")]
+    pub id: String,
+    #[serde(deserialize_with = "or_default")]
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Lyrics {
+    #[serde(deserialize_with = "or_default")]
+    pub lyrics: Vec<LyricLine>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct LyricLine {
+    #[serde(deserialize_with = "or_default")]
+    pub text: String,
+    /// When it is sung, in ticks, if the file says so.
+    pub start: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

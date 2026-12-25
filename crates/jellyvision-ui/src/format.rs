@@ -43,6 +43,12 @@ pub fn title(item: &Item) -> &str {
     }
 }
 
+/// Everybody on a song, or whose album it is.
+pub fn artists(item: &Item) -> String {
+    let own = item.album_artist.clone().filter(|_| item.kind == ItemKind::MusicAlbum || item.artists.is_empty());
+    own.unwrap_or_else(|| item.artists.join(", "))
+}
+
 /// What kind of extra something is, in words.
 pub fn extra(item: &Item) -> &'static str {
     match item.extra_type.as_deref() {

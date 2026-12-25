@@ -1,7 +1,7 @@
 use super::scroller;
 use crate::format;
 use crate::icons::*;
-use crate::parts::{CAPTION, Room, Tile, button, empty, facts, scenery, shelf};
+use crate::parts::{CAPTION, Room, Tile, button, cover_height, empty, facts, scenery, shelf};
 use crate::state::{Page, Ui};
 use crate::theme::font;
 use jellyvision_core::{HomeRowKind, Item, ItemKind, Network};
@@ -36,7 +36,8 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
     for (n, r) in rows.iter().enumerate() {
         let wide = r.kind != HomeRowKind::Latest;
         let w = if wide { room.wide() } else { room.poster() };
-        let h = if wide { w * 9.0 / 16.0 } else { w * 1.5 };
+        let kind = r.items.first().map_or(ItemKind::Movie, |i| i.kind);
+        let h = if wide { w * 9.0 / 16.0 } else { cover_height(kind, w) };
         let (key, title, more) = match r.kind {
             HomeRowKind::Resume => ("resume".to_owned(), "Continue watching".to_owned(), None),
             HomeRowKind::NextUp => ("next".to_owned(), "Next up".to_owned(), None),

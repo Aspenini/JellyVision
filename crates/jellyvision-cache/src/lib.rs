@@ -11,7 +11,7 @@ mod store;
 pub mod sync;
 
 pub use artwork::Artwork;
-pub use store::{Card, Facets, Filter, PendingMark, Sort, Store, SyncState, View};
+pub use store::{Card, Facets, Filter, Music, Part, PendingMark, Sort, Store, SyncState, View, artists_of};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CacheError {

@@ -206,9 +206,9 @@ fn a_second_sync_asks_only_for_changes_and_notices_deletions() {
     server.remove("movie00100");
     app.engine.send(Command::Refresh);
     app.whole_library("library-movies", 649);
-    // Two deltas and a count for each of four libraries, and one list of ids.
+    // Two deltas and a count for each of five libraries, and one list of ids.
     std::thread::sleep(Duration::from_millis(300));
-    assert!(server.count("GET /Items") - before <= 13, "{}", server.count("GET /Items") - before);
+    assert!(server.count("GET /Items") - before <= 16, "{}", server.count("GET /Items") - before);
 }
 
 #[test]

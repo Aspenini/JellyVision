@@ -1,7 +1,9 @@
 pub(crate) mod add_to;
 mod detail;
+pub(crate) use detail::gathers;
 mod home;
 mod library;
+mod music;
 mod player;
 mod search;
 mod settings;
@@ -22,17 +24,22 @@ pub(crate) fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         cx.reduced_motion(true);
     }
     s.frame.set(s.frame.get() + 1);
-    let room = Room::new(cx.window_size());
+    let mut room = Room::new(cx.window_size());
+    let music = s.watching.as_ref().filter(|w| w.music);
+    if music.is_some() {
+        room.bar = music::BAR;
+    }
     s.density.set(cx.env().scale);
     s.in_front.set(cx.window_focused());
 
     s.full.set(cx.is_full_screen());
     let root = el().w_full().h_full().fill(s.theme.bg).directional_focus();
     let root = match (&s.watching, s.stage) {
-        (Some(w), _) => root.child(player::view(s, w, room, cx.is_full_screen())),
-        (None, Stage::Starting) => root,
-        (None, Stage::SignIn) => root.child(sign_in::view(s, room)),
-        (None, Stage::Browsing) => {
+        (Some(w), _) if !w.music => root.child(player::view(s, w, room, cx.is_full_screen())),
+        (Some(w), _) if s.listening => root.child(music::full(s, w, room)),
+        (_, Stage::Starting) => root,
+        (_, Stage::SignIn) => root.child(sign_in::view(s, room)),
+        (_, Stage::Browsing) => {
             let page = match s.page() {
                 Page::Home => home::view(s, room),
                 Page::Library(id) => library::view(s, room, id),
@@ -42,7 +49,11 @@ pub(crate) fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             };
             let enter = Transition::opacity().combined(Transition::offset(0.0, 10.0));
             let page = page.transition(Transition::asymmetric(enter, Transition::opacity()));
-            root.child(page).child(rail(s, room)).children(s.adding.as_ref().map(|a| add_to::view(s, room, a)))
+            let bar = music.map(|w| music::bar(s, w, room));
+            root.child(page)
+                .child(rail(s, room))
+                .children(bar)
+                .children(s.adding.as_ref().map(|a| add_to::view(s, room, a)))
         }
     };
     match &s.notice {
@@ -77,13 +88,12 @@ fn rail(s: &Ui, room: Room) -> El {
             Some("tvshows") => &SERIES,
             Some("boxsets") | None => &FOLDER,
             Some("playlists") => &PLAYLIST,
-            // Music, books, photos and live television aren't for this app.
+            Some("music") => &MUSIC,
+            // Books, photos and live television aren't for this app.
             _ => return None,
         };
         Some((Page::Library(l.id.clone()), glyph, l.name.clone()))
     }));
-    let most = if room.narrow() { 3 } else { 1 + ((room.h - 300.0) / 72.0).max(1.0) as usize };
-    places.truncate(most);
     places.push((Page::Search, &SEARCH, "Search".into()));
     let settings = (Page::Settings, &SETTINGS, "Settings".to_owned());
     let item = |(page, glyph, name): (Page, &'static Icon, String)| {
@@ -115,15 +125,16 @@ fn rail(s: &Ui, room: Room) -> El {
     };
     let bar = if room.narrow() {
         places.push(settings);
-        return row()
+        // As many as there are libraries; what doesn't fit is a swipe away.
+        let fits = places.len() as f32 * 76.0 <= room.w;
+        let line = row().key("rail-places").size(room.w, 72.0).items_center().children(places.into_iter().map(item));
+        return el()
             .key("rail")
             .role("navigation")
             .pin(Some(0.0), None, None, Some(0.0))
             .size(room.w, 72.0)
-            .items_center()
-            .justify_evenly()
             .fill(t.bg.alpha(0.94))
-            .children(places.into_iter().map(item));
+            .child(if fits { line.justify_evenly() } else { line.px(8.0).scroll_x() });
     } else {
         col()
             .key("rail")
@@ -138,7 +149,8 @@ fn rail(s: &Ui, room: Room) -> El {
                 [(0.0, t.bg), (0.75, t.bg.alpha(0.94)), (1.0, t.bg.alpha(0.0))],
             )
     };
-    let bar = bar.children(places.into_iter().map(item)).child(el().grow(1.0));
+    let list = col().key("rail-places").w(room.rail).grow(1.0).min_h(0.0).gap(2.0).items_center();
+    let bar = bar.child(list.scroll(ScrollSpec { stick_bottom: false }).children(places.into_iter().map(item)));
     let bar = if s.network == Network::Offline {
         bar.child(
             col()
@@ -178,7 +190,7 @@ fn notice(s: &Ui, room: Room, what: &str) -> El {
     let t = &s.theme;
     row()
         .key("notice")
-        .pin(Some(0.0), None, None, Some(if room.narrow() { 92.0 } else { 32.0 }))
+        .pin(Some(0.0), None, None, Some(room.bar + if room.narrow() { 92.0 } else { 32.0 }))
         .w(room.w)
         .justify_center()
         .inert()

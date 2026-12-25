@@ -1,9 +1,11 @@
+use super::music::{Lead, song};
 use super::scroller;
+use crate::art;
 use crate::icons::*;
-use crate::parts::{CAPTION, GAP, Room, Tile, choices, empty, round};
+use crate::parts::{CAPTION, GAP, Room, Tile, choices, cover_height, empty, round};
 use crate::state::{Page, Shelf, Ui};
 use crate::theme::font;
-use jellyvision_core::{Filter, Sort};
+use jellyvision_core::{Filter, Item, Part, Sort, View};
 use rune::{Cursor, El, Tx, col, el, icon, row, text};
 
 const SORTS: [(Sort, &str); 5] = [
@@ -20,6 +22,67 @@ const FILTERS: [(Filter, &str); 5] = [
     (Filter::Watched, "Watched"),
     (Filter::Favorites, "Favourites"),
 ];
+
+/// Nobody ticks off songs.
+const HEARD: [(Filter, &str); 2] = [(Filter::All, "All"), (Filter::Favorites, "Favourites")];
+const PARTS: [(Part, &str); 3] = [(Part::Titles, "Albums"), (Part::Artists, "Artists"), (Part::Songs, "Songs")];
+
+/// Songs a queue takes from a list. Longer than anybody listens.
+const MOST: usize = 5000;
+
+impl Ui {
+    /// Plays the songs on the open library page from number `at` on.
+    fn play_cards(&mut self, at: usize, shuffle: bool, tx: &mut Tx) {
+        let Some(shelf) = &self.shelf else { return };
+        let songs = shelf.cards.iter().skip(at).take(MOST).map(|c| {
+            let music = c.music.as_deref().cloned().unwrap_or_default();
+            Item {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                kind: c.kind,
+                artists: vec![music.artist],
+                album: music.album,
+                album_id: music.album_id,
+                album_primary_image_tag: music.album_cover,
+                run_time_ticks: music.ticks,
+                image_tags: c.poster.iter().map(|p| ("Primary".to_owned(), p.clone())).collect(),
+                ..Item::default()
+            }
+        });
+        let songs = songs.collect();
+        self.play_all(songs, 0, shuffle, tx);
+    }
+}
+
+fn songs(s: &Ui, room: Room, shelf: &Shelf) -> El {
+    let w = room.content();
+    col()
+        .key("songs")
+        .w_full()
+        .pl(room.left())
+        .pr(room.gutter)
+        .virtual_grid(
+            shelf.cards.len(),
+            (w, 60.0),
+            |s: &Ui, i| s.shelf.as_ref().and_then(|x| Some(x.cards.get(i)?.id.as_str())).unwrap_or_default().into(),
+            move |s: &Ui, i| {
+                let Some(c) = s.shelf.as_ref().and_then(|x| x.cards.get(i)) else { return el() };
+                let music = c.music.as_deref().cloned().unwrap_or_default();
+                let px = 44.0 * s.density.get();
+                let own = art::poster(&c.id, c.poster.as_deref(), px);
+                let cover = own.or_else(|| art::poster(music.album_id.as_deref()?, music.album_cover.as_deref(), px));
+                let under = [Some(music.artist), music.album].into_iter().flatten().filter(|x| !x.is_empty());
+                let under = under.collect::<Vec<_>>().join("  ·  ");
+                let seconds = music.ticks.map(jellyvision_core::api::ticks_to_seconds);
+                let line = song(s, format!("song-{i}"), Lead::Cover(cover), &c.name, &under, seconds, &c.id)
+                    .on_press(move |s: &mut Ui, tx: &mut Tx| s.play_cards(i, false, tx));
+                row().w(w).h(60.0).items_center().child(line)
+            },
+        )
+        .virtual_grid_cols(1)
+        .virtual_rows_version((shelf.version, s.watching.as_ref().map(|w| w.id.clone())))
+        .virtual_overscan(0.75, 1.0)
+}
 
 /// All there is to narrow the library down by. Pressing what is on turns it off.
 fn narrow(s: &Ui, shelf: &Shelf) -> El {
@@ -84,10 +147,18 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
     let page = scroller(s, room, Page::Library(id.to_owned()).key());
     let Some(shelf) = s.shelf.as_ref().filter(|x| x.id == id) else { return page };
 
+    let music = s.libraries.iter().any(|l| l.id == id && l.collection_type.as_deref() == Some("music"));
+    let part = shelf.view.part;
+    let what = match (music, part) {
+        (_, Part::Artists) => "artist",
+        (_, Part::Songs) => "song",
+        (true, _) => "album",
+        _ => "title",
+    };
     let count = match (shelf.cards.len(), shelf.syncing) {
         (n, true) => format!("{n} so far, still loading"),
-        (1, _) => "1 title".into(),
-        (n, _) => format!("{n} titles"),
+        (1, _) => format!("1 {what}"),
+        (n, _) => format!("{n} {what}s"),
     };
     let heading = row()
         .items_baseline()
@@ -111,6 +182,7 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
                 .gap(6.0)
                 .items_center()
                 .flex_wrap()
+                .max_w(room.content())
                 .child(choices(s, "sort", "Sort by", &SORTS, view.sort, |s, sort, tx| {
                     s.arrange(|v| (v.sort, v.reversed) = (sort, false), tx)
                 }))
@@ -125,7 +197,7 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
                 .gap(6.0)
                 .items_center()
                 .flex_wrap()
-                .child(choices(s, "filter", "Show", &FILTERS, filter, |s, filter, tx| {
+                .child(choices(s, "filter", "Show", if music { &HEARD } else { &FILTERS }, filter, |s, filter, tx| {
                     s.arrange(|v| v.filter = filter, tx)
                 }))
                 .child(
@@ -155,7 +227,21 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
                     )
                 })),
         );
-    let controls = col().gap(18.0).child(controls).children(s.filtering.then(|| narrow(s, shelf)));
+    let parts = music.then(|| {
+        row()
+            .gap(10.0)
+            .items_center()
+            .child(choices(s, "part", "Look through", &PARTS, part, |s, part, tx| {
+                // Artists have neither a year nor a genre to go by.
+                s.arrange(|v| *v = View { part, ..View::default() }, tx)
+            }))
+            .children((part == Part::Songs && !shelf.cards.is_empty()).then(|| {
+                round(s, "shuffle", &SHUFFLE, "Shuffle these songs", false)
+                    .size(38.0, 38.0)
+                    .on_press(|s: &mut Ui, tx: &mut Tx| s.play_cards(0, true, tx))
+            }))
+    });
+    let controls = col().gap(18.0).children(parts).child(controls).children(s.filtering.then(|| narrow(s, shelf)));
     let page =
         page.child(col().pl(room.left()).pr(room.gutter).pt(34.0).pb(24.0).gap(18.0).child(heading).child(controls));
 
@@ -182,7 +268,11 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
         return page.child(row().pl(room.left()).pt(40.0).child(message));
     }
 
-    let (cols, w, h) = room.posters();
+    if part == Part::Songs {
+        return page.child(songs(s, room, shelf)).child(el().h(room.foot()));
+    }
+    let (cols, w, _) = room.posters();
+    let h = cover_height(shelf.cards[0].kind, w);
     page.child(
         col()
             .key("grid")
@@ -203,7 +293,7 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
                 },
             )
             .virtual_grid_cols(cols)
-            .virtual_rows_version((shelf.version, cols))
+            .virtual_rows_version((shelf.version, cols, h as u32))
             .virtual_overscan(0.75, 1.0),
     )
     .child(el().h(room.foot()))

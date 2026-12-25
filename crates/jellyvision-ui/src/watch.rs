@@ -2,7 +2,7 @@
 
 use crate::queue::Repeat;
 use crate::state::Ui;
-use jellyvision_core::{Command, Item, Offer, Playback, Tick, TickKind, Want};
+use jellyvision_core::{Command, Item, ItemKind, Offer, Playback, Tick, TickKind, Want};
 use jellyvision_player::{Media, Phase, Status, SubtitleFile, Track, TrackKind};
 use rune::{Key, KeyEvent, MediaKey, Tx};
 use std::sync::Arc;
@@ -42,8 +42,16 @@ pub(crate) enum Pick {
     Server(i32),
 }
 
+/// A line of a song, and the second it is sung at if that is known.
+pub(crate) type Words = Vec<(Option<f64>, String)>;
+
 pub(crate) struct Watching {
     pub id: String,
+    /// Plays below the pages instead of over them.
+    pub music: bool,
+    /// As the page had it that playback started on.
+    item: Item,
+    pub lyrics: Words,
     /// Known from the page playback started on, before the server has answered.
     pub title: String,
     pub playback: Option<Arc<Playback>>,
@@ -70,10 +78,13 @@ pub(crate) struct Watching {
 }
 
 impl Watching {
-    fn new(id: String, title: String, clock: f64) -> Self {
+    fn new(item: &Item, clock: f64) -> Self {
         Self {
-            id,
-            title,
+            id: item.id.clone(),
+            title: crate::format::title(item).to_owned(),
+            music: item.kind == ItemKind::Audio,
+            item: item.clone(),
+            lyrics: Vec::new(),
             playback: None,
             status: Status { phase: Phase::Loading, ..Status::default() },
             scrub: None,
@@ -90,6 +101,16 @@ impl Watching {
             subtitle_delay: 0.0,
             held: false,
         }
+    }
+
+    /// What is playing, as well as it is known by now.
+    pub fn shown(&self) -> &Item {
+        self.playback.as_ref().map_or(&self.item, |p| &p.item)
+    }
+
+    /// The line being sung.
+    pub fn line_now(&self) -> Option<usize> {
+        self.lyrics.iter().rposition(|(at, _)| at.is_some_and(|at| at <= self.status.time + 0.15))
     }
 
     /// What there is to pick from. Off isn't in it.
@@ -187,10 +208,21 @@ impl Ui {
     /// Plays an item without touching the queue it may be from.
     pub(crate) fn start(&mut self, item: &Item, from_start: bool, tx: &mut Tx) {
         self.report_stop();
-        self.watching = Some(Watching::new(item.id.clone(), crate::format::title(item).to_owned(), self.clock));
+        let watching = Watching::new(item, self.clock);
+        let music = watching.music;
+        self.listening &= music;
+        self.watching = Some(watching);
         self.ask_to_play(item.id.clone(), from_start, false, (None, None));
-        tx.set_keep_awake(true);
-        tx.blur();
+        // Nobody has to look at music, nor lose their place in a page over it.
+        tx.set_keep_awake(!music);
+        if !music {
+            tx.blur();
+        }
+    }
+
+    /// Whether the player has the window to itself, and with it the keys.
+    pub(crate) fn player_in_front(&self) -> bool {
+        self.watching.as_ref().is_some_and(|w| !w.music || self.listening)
     }
 
     fn ask_to_play(
@@ -258,6 +290,9 @@ impl Ui {
             show_subtitles: self.config.show_subtitles,
             subtitle_delay: w.subtitle_delay,
         });
+        if w.music && playback.item.has_lyrics != Some(false) {
+            self.engine.send(Command::Lyrics(w.id.clone()));
+        }
         let (paused, speed) = (w.status.paused, w.status.speed);
         let old = w.playback.replace(playback);
         if let Some(old) = old.filter(|_| switched) {
@@ -315,13 +350,24 @@ impl Ui {
             }
             // Until this video was handed over, the player still talks about the one before.
             Ok(Some(status)) if w.playback.is_some() && w.status != status => {
+                // A page needn't be drawn again for every step of a song's clock.
+                let steps = if self.listening { 10.0 } else { 1.0 };
+                let step = |s: &Status| (s.time * steps) as i64;
+                let same = Status { time: status.time, buffered: status.buffered, ..w.status.clone() } == status;
+                let line = w.line_now();
+                changed = !w.music || !same || step(&w.status) != step(&status);
                 w.status = status;
-                changed = true;
+                if self.listening
+                    && w.line_now() != line
+                    && let Some(n) = w.line_now()
+                {
+                    tx.scroll_center_in("lyrics", format!("lyric-{n}"));
+                }
             }
             _ => {}
         }
 
-        if w.controls {
+        if w.controls && !w.music {
             let hold = w.status.paused || w.menu.is_some() || w.scrub.is_some() || w.is_waiting() || w.error.is_some();
             if hold {
                 w.controls_until = clock + CONTROLS;
@@ -407,10 +453,15 @@ impl Ui {
             return;
         }
         self.report_stop();
-        self.watching = None;
+        let music = self.watching.take().is_some_and(|w| w.music);
         self.queue = None;
+        self.listening = false;
         self.video.stop();
         tx.set_keep_awake(false);
+        if music {
+            // The page has been there all along.
+            return self.configure(|_| {});
+        }
         tx.set_cursor(None);
         tx.set_full_screen(false);
         // The volume moved in many small steps; it is only written down now.
@@ -552,6 +603,8 @@ impl Ui {
             Key::Escape | Key::BrowserBack | Key::Backspace => {
                 if let Some(w) = self.watching.as_mut().filter(|w| w.menu.is_some()) {
                     w.menu = None;
+                } else if self.listening {
+                    self.listening = false;
                 } else {
                     self.stop_watching(tx);
                 }
@@ -615,10 +668,7 @@ impl Ui {
 
     pub(crate) fn retry(&mut self, tx: &mut Tx) {
         let Some(w) = &self.watching else { return };
-        let item = w
-            .playback
-            .as_ref()
-            .map_or_else(|| Item { id: w.id.clone(), name: w.title.clone(), ..Item::default() }, |p| p.item.clone());
+        let item = w.playback.as_ref().map_or_else(|| w.item.clone(), |p| p.item.clone());
         self.start(&item, false, tx);
     }
 }

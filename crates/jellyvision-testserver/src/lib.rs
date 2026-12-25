@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 pub const TOKEN: &str = "test-token";
 const MOVIES: &str = "library-movies";
 const SHOWS: &str = "library-shows";
+const MUSIC: &str = "library-music";
 const PLAYLISTS: &str = "library-playlists";
 const COLLECTIONS: &str = "library-collections";
 const TICKS: i64 = 10_000_000;
@@ -189,6 +190,9 @@ fn serve(mut stream: TcpStream, state: &State) -> std::io::Result<()> {
             state.pick(|i| i["Id"] == id).first().and_then(|i| i["RunTimeTicks"].as_i64()).unwrap_or(600 * TICKS);
         return video::serve(&mut stream, (ticks / TICKS) as usize, request.headers.get("range").map(String::as_str));
     }
+    if request.path.starts_with("/Audio/") && request.path.ends_with("/stream") {
+        return video::song(&mut stream, request.headers.get("range").map(String::as_str));
+    }
     if request.path.contains("/Images/") {
         let width = request.query.get("maxWidth").and_then(|w| w.parse().ok()).unwrap_or(300);
         let part = |n| request.path.split('/').nth(n).unwrap_or_default();
@@ -291,14 +295,40 @@ impl State {
             ("GET", ["UserViews"]) => page(vec![
                 json!({ "Id": MOVIES, "Name": "Films", "Type": "CollectionFolder", "CollectionType": "movies" }),
                 json!({ "Id": SHOWS, "Name": "Series", "Type": "CollectionFolder", "CollectionType": "tvshows" }),
+                json!({ "Id": MUSIC, "Name": "Music", "Type": "CollectionFolder", "CollectionType": "music" }),
                 json!({ "Id": PLAYLISTS, "Name": "Playlists", "Type": "CollectionFolder", "CollectionType": "playlists" }),
                 json!({ "Id": COLLECTIONS, "Name": "Preserved Collections", "Type": "CollectionFolder", "CollectionType": "boxsets" }),
             ]),
             ("GET", ["Items"]) => self.query(r),
+            ("GET", ["Artists"]) => page(self.pick(|i| i["Type"] == "MusicArtist" && named(i, r))),
+            ("GET", ["Artists", "AlbumArtists"]) => page(self.pick(|i| i["Type"] == "MusicArtist")),
+            ("GET", ["Items", _, "InstantMix"]) => {
+                page(self.pick(|i| i["Type"] == "Audio").into_iter().step_by(7).take(12).collect())
+            }
+            ("GET", ["Audio", id, "Lyrics"]) => {
+                let song = self.pick(|i| i["Id"] == *id && i["HasLyrics"] == true).pop()?;
+                let words = [
+                    "The tide went out at four",
+                    "and left the lamp alone",
+                    "",
+                    "Nobody wound the clock",
+                    "Nobody came back home",
+                    "So sing it to the harbour",
+                    "sing it to the foam",
+                    "The tide comes in at ten",
+                    "and brings the morning on",
+                ];
+                let line = |(n, text): (usize, &&str)| json!({ "Text": text, "Start": (n as i64 * 6 + 2) * TICKS });
+                json!({ "Metadata": { "Title": song["Name"] }, "Lyrics": words.iter().enumerate().map(line).collect::<Vec<_>>() })
+            }
             ("GET", ["Persons"]) => page(self.pick(|i| i["Type"] == "Person" && named(i, r))),
             ("DELETE", ["Videos", "ActiveEncodings"]) => Value::Null,
             ("GET", ["Items", "Latest"]) => {
-                let kind = if r.query.get("parentId").is_some_and(|p| p == MOVIES) { "Movie" } else { "Series" };
+                let kind = match r.query.get("parentId").map(String::as_str) {
+                    Some(MOVIES) => "Movie",
+                    Some(MUSIC) => "MusicAlbum",
+                    _ => "Series",
+                };
                 json!(self.pick(|i| i["Type"] == kind).into_iter().skip(5).take(20).collect::<Vec<_>>())
             }
             ("GET", ["Items", id]) => self.pick(|i| i["Id"] == *id).pop()?,
@@ -422,11 +452,15 @@ impl State {
             let ids = collection["Contains"].as_array().cloned().unwrap_or_default();
             return page(ids.iter().filter_map(|id| self.pick(|i| i["Id"] == *id).pop()).collect());
         }
+        let artist = r.query.get("albumArtistIds").or(r.query.get("artistIds"));
         let kinds = r.query.get("includeItemTypes").cloned().unwrap_or_default();
         let person = r.query.get("personIds");
         let all = self.pick(|i| {
             kinds.split(',').any(|k| i["Type"] == k)
                 && named(i, r)
+                && (i["Type"] != "Audio" || !parent.starts_with("album") || i["AlbumId"] == parent)
+                && artist
+                    .is_none_or(|a| i["AlbumArtists"].as_array().is_some_and(|all| all.iter().any(|x| x["Id"] == *a)))
                 && person.is_none_or(|p| i["People"].as_array().is_some_and(|all| all.iter().any(|x| x["Id"] == *p)))
         });
         let total = all.len();
@@ -625,6 +659,44 @@ fn catalogue(movies: usize) -> Vec<Value> {
                     "Trickplay": trickplay(&id),
                 });
                 all.push(with(common(&id, &title, episode + s), extra));
+            }
+        }
+    }
+    // The third artist's songs have no words written down.
+    for (a, name) in ["The Harbour Lights", "Ines Valcourt Quartet", "Paper Kites"].iter().enumerate() {
+        let artist = format!("artist{a}");
+        let artists = json!([{ "Id": artist, "Name": name }]);
+        let mut person = common(&artist, name, a + 2);
+        person["People"] = json!([]);
+        person["ProductionYear"] = Value::Null;
+        all.push(with(person, json!({ "Type": "MusicArtist" })));
+        for b in 0..4 {
+            let album = format!("album{a}{b}");
+            let album_name = title(a * 40 + b * 13 + 5);
+            let mut item = common(&album, &album_name, a * 4 + b);
+            item["People"] = json!([]);
+            item["OfficialRating"] = Value::Null;
+            let songs = 9 + b;
+            all.push(with(item, json!({
+                "Type": "MusicAlbum", "AlbumArtist": name, "AlbumArtists": artists, "Artists": [name], "ChildCount": songs,
+                "RunTimeTicks": songs as i64 * 215 * TICKS, "BackdropImageTags": [],
+            })));
+            for n in 1..=songs {
+                let id = format!("{album}song{n:02}");
+                let guest = if n % 5 == 4 { json!([name, "Elio Marchetti"]) } else { json!([name]) };
+                all.push(json!({
+                    "Id": id, "Name": title(a * 61 + b * 17 + n * 3), "SortName": title(a * 61 + b * 17 + n * 3).to_lowercase(),
+                    "Type": "Audio", "Album": album_name, "AlbumId": album, "AlbumPrimaryImageTag": "t1",
+                    "AlbumArtist": name, "AlbumArtists": artists, "Artists": guest, "ImageTags": {},
+                    "IndexNumber": (n - 1) % 8 + 1, "ParentIndexNumber": (n - 1) / 8 + 1, "ProductionYear": 2026 - ((a * 4 + b) * 5 % 40),
+                    "Genres": [GENRES[(a * 4 + b) % 8]], "RunTimeTicks": (150 + n as i64 * 37 % 130) * TICKS, "HasLyrics": a < 2,
+                    "DateCreated": "2026-03-01T12:00:00.0000000Z",
+                    "MediaSources": [{
+                        "Id": id, "Name": "Original", "Container": "flac", "Bitrate": 900_000, "SupportsDirectPlay": true,
+                        "SupportsTranscoding": true,
+                        "MediaStreams": [{ "Type": "Audio", "Index": 0, "Codec": "flac", "Channels": 2, "DisplayTitle": "FLAC - Stereo" }],
+                    }],
+                }));
             }
         }
     }

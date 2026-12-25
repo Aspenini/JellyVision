@@ -1,16 +1,20 @@
 use super::scroller;
 use crate::icons::*;
-use crate::parts::{CAPTION, Room, Tile, empty, shelf};
+use crate::parts::{CAPTION, Room, Tile, cover_height, empty, shelf};
 use crate::state::{Page, Results, Ui};
 use jellyvision_core::{Item, ItemKind};
 use rune::{Align, El, TextStyle, Tx, col, el, icon, row, text_input};
 
 /// Results in the order they are shown, each with its heading.
-const GROUPS: [(&str, &[ItemKind]); 5] = [
+const GROUPS: [(&str, &[ItemKind]); 9] = [
     ("Films", &[ItemKind::Movie, ItemKind::Video, ItemKind::MusicVideo]),
     ("Series", &[ItemKind::Series]),
     ("Episodes", &[ItemKind::Episode]),
+    ("Artists", &[ItemKind::MusicArtist]),
+    ("Albums", &[ItemKind::MusicAlbum]),
+    ("Songs", &[ItemKind::Audio]),
     ("Collections", &[ItemKind::BoxSet]),
+    ("Playlists", &[ItemKind::Playlist]),
     ("People", &[ItemKind::Person]),
 ];
 
@@ -39,7 +43,7 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
                 .grow(1.0)
                 .align_y(Align::Center)
                 .color(t.text)
-                .placeholder("Films, series, episodes, people", t.faint)
+                .placeholder("Films, series, music, people", t.faint)
                 .on_edit(|s: &mut Ui| &mut s.query)
                 .on_input_change(|s: &mut Ui, _| s.search_changed()),
         );
@@ -70,7 +74,7 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
         }
         let wide = kinds.contains(&ItemKind::Episode);
         let w = if wide { room.wide().min(300.0) } else { room.poster() };
-        let h = if wide { w * 9.0 / 16.0 } else { w * 1.5 };
+        let h = if wide { w * 9.0 / 16.0 } else { cover_height(kinds[0], w) };
         page = page.child(
             shelf(
                 s,
@@ -85,7 +89,11 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
                     let Some(item) = group(s, n).nth(i) else { return el() };
                     let id = item.id.clone();
                     let tile = if wide { Tile::wide(s, item, w) } else { Tile::poster(s, item, w) };
-                    tile.build(s, w, h).on_press(move |s: &mut Ui, tx: &mut Tx| s.open(Page::Detail(id.clone()), tx))
+                    let song = (item.kind == ItemKind::Audio).then(|| item.clone());
+                    tile.build(s, w, h).on_press(move |s: &mut Ui, tx: &mut Tx| match &song {
+                        Some(song) => s.play(song, true, tx),
+                        None => s.open(Page::Detail(id.clone()), tx),
+                    })
                 },
             )
             .mb(18.0),
