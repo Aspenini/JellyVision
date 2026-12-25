@@ -74,6 +74,27 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
             },
         ));
     }
+    if !d.extras.is_empty() {
+        let w = room.wide().min(260.0);
+        let h = w * 9.0 / 16.0;
+        let of = |s: &Ui, i: usize| s.detail.as_ref().and_then(|d| d.extras.get(i)).cloned();
+        body = body.child(
+            shelf(
+                s,
+                room,
+                "extras",
+                Some(("Trailers and extras", None)),
+                d.extras.len(),
+                (w, h + CAPTION),
+                move |s, i| format!("extra:{}", of(s, i).map(|x| x.id).unwrap_or_default()).into(),
+                move |s, i| {
+                    let Some(x) = of(s, i) else { return el() };
+                    Tile::extra(s, &x, w).build(s, w, h).on_press(move |s: &mut Ui, tx: &mut Tx| s.play(&x, false, tx))
+                },
+            )
+            .mt(18.0),
+        );
+    }
     if !d.similar.is_empty() {
         let w = room.poster();
         let h = w * 1.5;
@@ -181,6 +202,12 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
                 .on_press(|s: &mut Ui, tx: &mut Tx| s.play_page(None, true, tx)),
         );
     }
+    if let Some(trailer) = trailer(d) {
+        buttons = buttons.child(
+            button(s, "trailer", Some(&TRAILER), "Trailer", false)
+                .on_press(move |s: &mut Ui, tx: &mut Tx| s.play_trailer(&trailer, tx)),
+        );
+    }
     let (watched, loved, wanted): (Item, Item, Item) = (item.clone(), item.clone(), item.clone());
     let (played, favorite) = (item.user_data.played, item.user_data.is_favorite);
     out = out.child(
@@ -189,10 +216,10 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
                 round(s, "watched", &CHECK, if played { "Mark as unwatched" } else { "Mark as watched" }, played)
                     .on_press(move |s: &mut Ui| s.toggle_played(&watched))
             }))
-            .child(
+            .children((!matches!(item.kind, ItemKind::Person | ItemKind::Playlist)).then(|| {
                 round(s, "add-to-playlist", &PLAYLIST, "Add to a playlist", false)
-                    .on_press(move |s: &mut Ui, tx: &mut Tx| s.add_to_playlist(&wanted, tx)),
-            )
+                    .on_press(move |s: &mut Ui, tx: &mut Tx| s.add_to_playlist(&wanted, tx))
+            }))
             .child(
                 round(
                     s,
@@ -217,6 +244,36 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
         })));
     }
     out
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Trailer {
+    Here(Box<Item>),
+    /// Opens in the browser.
+    Elsewhere(String),
+}
+
+/// The server's own copy goes before a link: it plays here, and is still there in ten years.
+fn trailer(d: &Detail) -> Option<Trailer> {
+    if let Some(own) = d.extras.iter().find(|x| format::extra(x) == "Trailer") {
+        return Some(Trailer::Here(Box::new(own.clone())));
+    }
+    // Whatever else a server may have written down there is not for the system to open.
+    let web = |url: &&String| url.starts_with("https://") || url.starts_with("http://");
+    d.item.remote_trailers.iter().filter_map(|l| l.url.as_ref()).find(web).cloned().map(Trailer::Elsewhere)
+}
+
+impl Ui {
+    fn play_trailer(&mut self, trailer: &Trailer, tx: &mut Tx) {
+        match trailer {
+            Trailer::Here(item) => self.play(item, true, tx),
+            Trailer::Elsewhere(url) => {
+                if tx.open_url(url).is_err() {
+                    self.say("The trailer's address doesn't work.".into());
+                }
+            }
+        }
+    }
 }
 
 /// What on a page can be played one after another.
@@ -467,4 +524,23 @@ fn seasons(s: &Ui, room: Room, d: &Detail) -> El {
 
 fn in_season<'a>(d: &'a Detail, season: &'a str) -> impl Iterator<Item = &'a Item> {
     d.episodes.iter().filter(move |e| e.season_id.as_deref() == Some(season))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_own_trailer_goes_first_and_only_web_addresses_count() {
+        let link = |url: &str| jellyvision_core::api::Link { url: Some(url.into()), name: None };
+        let mut d = Detail::default();
+        assert_eq!(trailer(&d), None);
+        d.item.remote_trailers = vec![link("file:///C:/Windows/notepad.exe"), link("ms-settings:")];
+        assert_eq!(trailer(&d), None);
+        d.item.remote_trailers.push(link("https://example.com/trailer"));
+        assert_eq!(trailer(&d), Some(Trailer::Elsewhere("https://example.com/trailer".into())));
+        let own = Item { kind: ItemKind::Trailer, ..Item::default() };
+        d.extras = vec![Item { extra_type: Some("Interview".into()), ..Item::default() }, own.clone()];
+        assert_eq!(trailer(&d), Some(Trailer::Here(Box::new(own))));
+    }
 }

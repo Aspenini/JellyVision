@@ -12,8 +12,8 @@ use std::time::Duration;
 /// What a grid or list needs.
 const LIST_FIELDS: &str = "SortName,Overview,Genres,DateCreated,ParentId,ChildCount";
 /// What a detail page needs on top.
-const DETAIL_FIELDS: &str =
-    "SortName,Overview,Genres,DateCreated,ParentId,ChildCount,People,Taglines,MediaSources,Chapters,Trickplay";
+const DETAIL_FIELDS: &str = "SortName,Overview,Genres,DateCreated,ParentId,ChildCount,People,Taglines,MediaSources,Chapters,Trickplay,\
+     RemoteTrailers";
 
 /// How this installation introduces itself to the server.
 #[derive(Clone, Debug)]
@@ -322,6 +322,17 @@ impl Client {
         let limit = limit.to_string();
         let query = [("userId", self.user()?), ("limit", &*limit), ("fields", LIST_FIELDS)];
         Ok(self.get::<ItemPage>(&format!("Items/{id}/Similar"), &query).await?.items)
+    }
+
+    /// Trailers first, then what else came with it: scenes left out, how it was made.
+    pub async fn extras(&self, id: &str) -> Result<Vec<Item>, ApiError> {
+        let query = [("userId", self.user()?)];
+        let (trailers, features) = (format!("Items/{id}/LocalTrailers"), format!("Items/{id}/SpecialFeatures"));
+        let (trailers, features) =
+            tokio::join!(self.get::<Vec<Item>>(&trailers, &query), self.get::<Vec<Item>>(&features, &query));
+        let mut all = trailers?;
+        all.extend(features?);
+        Ok(all)
     }
 
     pub async fn seasons(&self, series: &str) -> Result<Vec<Item>, ApiError> {

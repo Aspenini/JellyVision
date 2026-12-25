@@ -696,6 +696,24 @@ fn a_playlist_is_made_from_a_film_reordered_and_played() {
 }
 
 #[test]
+fn trailers_play_and_extras_have_a_shelf() {
+    let mut t = Test::home();
+    t.press(Key::Text("/".into()));
+    t.until("the field", |t| t.focus() == "search-field");
+    t.type_text("amber observatory");
+    t.until("the film", |t| t.has("result:movie00001"));
+    t.click("result:movie00001");
+    t.until("its extras", |t| t.has("trailer") && t.rt.state.detail.as_ref().is_some_and(|d| d.extras.len() == 3));
+    t.click("trailer");
+    t.until("the trailer", |t| t.rt.state.watching.as_ref().is_some_and(|w| w.id == "extra0" && w.playback.is_some()));
+    t.press(Key::Escape);
+    t.show("extra:extra2");
+    assert!(t.says("Deleted scene"));
+    t.click("extra:extra2");
+    t.until("the scene", |t| t.rt.state.watching.as_ref().is_some_and(|w| w.id == "extra2"));
+}
+
+#[test]
 fn chapters_can_be_picked_and_stepped_through() {
     let mut t = Test::home();
     t.play_next_up();

@@ -34,6 +34,7 @@ pub enum ItemKind {
     Episode,
     BoxSet,
     Video,
+    Trailer,
     MusicVideo,
     MusicAlbum,
     MusicArtist,
@@ -51,7 +52,7 @@ pub enum ItemKind {
 impl ItemKind {
     /// Whether pressing Play on the item itself starts a video.
     pub fn is_playable(self) -> bool {
-        matches!(self, Self::Movie | Self::Episode | Self::Video | Self::MusicVideo)
+        matches!(self, Self::Movie | Self::Episode | Self::Video | Self::Trailer | Self::MusicVideo)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -62,6 +63,7 @@ impl ItemKind {
             Self::Episode => "Episode",
             Self::BoxSet => "BoxSet",
             Self::Video => "Video",
+            Self::Trailer => "Trailer",
             Self::MusicVideo => "MusicVideo",
             Self::MusicAlbum => "MusicAlbum",
             Self::MusicArtist => "MusicArtist",
@@ -83,6 +85,7 @@ impl ItemKind {
             "Episode" => Self::Episode,
             "BoxSet" => Self::BoxSet,
             "Video" => Self::Video,
+            "Trailer" => Self::Trailer,
             "MusicVideo" => Self::MusicVideo,
             "MusicAlbum" => Self::MusicAlbum,
             "MusicArtist" => Self::MusicArtist,
@@ -227,11 +230,23 @@ pub struct Item {
     pub user_data: UserData,
     #[serde(deserialize_with = "or_default")]
     pub chapters: Vec<Chapter>,
+    /// What it adds to another title: "Trailer", "BehindTheScenes", "DeletedScene" and such.
+    pub extra_type: Option<String>,
+    /// On other people's sites.
+    #[serde(deserialize_with = "or_default")]
+    pub remote_trailers: Vec<Link>,
     /// The place it has in the playlist it was asked for from.
     pub playlist_item_id: Option<String>,
     /// Small pictures from all along the video, by media source and by width.
     #[serde(deserialize_with = "or_default")]
     pub trickplay: BTreeMap<String, BTreeMap<String, Trickplay>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Link {
+    pub url: Option<String>,
+    pub name: Option<String>,
 }
 
 /// Small pictures taken at even steps, many to a sheet.

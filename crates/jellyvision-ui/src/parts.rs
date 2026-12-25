@@ -128,6 +128,12 @@ impl<'a> Tile<'a> {
         Self::new(item, art::wide_of(item, w * s.density.get()), &item.name, detail.into())
     }
 
+    pub fn extra(s: &Ui, item: &'a Item, w: f32) -> Self {
+        let length = item.runtime_seconds().map(format::clock);
+        let detail = [Some(format::extra(item).to_owned()), length].into_iter().flatten().collect::<Vec<_>>();
+        Self::new(item, art::wide_of(item, w * s.density.get()), &item.name, detail.join("  ·  ").into())
+    }
+
     pub fn card(s: &Ui, card: &'a Card, w: f32) -> Self {
         Self {
             image: art::poster(&card.id, card.poster.as_deref(), w * s.density.get()),

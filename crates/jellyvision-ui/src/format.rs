@@ -43,6 +43,23 @@ pub fn title(item: &Item) -> &str {
     }
 }
 
+/// What kind of extra something is, in words.
+pub fn extra(item: &Item) -> &'static str {
+    match item.extra_type.as_deref() {
+        Some("Trailer") => "Trailer",
+        Some("BehindTheScenes") => "Behind the scenes",
+        Some("DeletedScene") => "Deleted scene",
+        Some("Interview") => "Interview",
+        Some("Scene") => "Scene",
+        Some("Sample") => "Sample",
+        Some("Featurette") => "Featurette",
+        Some("Short") => "Short film",
+        Some("ThemeVideo") => "Theme video",
+        _ if item.kind == ItemKind::Trailer => "Trailer",
+        _ => "Extra",
+    }
+}
+
 pub fn left(item: &Item) -> Option<String> {
     let progress = f64::from(item.progress());
     let total = item.runtime_seconds()?;

@@ -230,7 +230,9 @@ impl Store {
                         || b.genres != merged.genres
                         || b.overview != merged.overview
                 });
-                if stale && merged.kind != ItemKind::Season {
+                // A film's extras are found on its page, not between the films.
+                let extra = merged.extra_type.is_some() || merged.kind == ItemKind::Trailer;
+                if stale && merged.kind != ItemKind::Season && !extra {
                     if before.is_some() {
                         unindex.execute([rowid])?;
                     }
@@ -477,6 +479,12 @@ fn keep_details(new: &Item, old: Option<&Item>) -> Item {
         }
         if item.trickplay.is_empty() {
             item.trickplay.clone_from(&old.trickplay);
+        }
+        if item.remote_trailers.is_empty() {
+            item.remote_trailers.clone_from(&old.remote_trailers);
+        }
+        if item.extra_type.is_none() {
+            item.extra_type.clone_from(&old.extra_type);
         }
         if item.chapters.is_empty() {
             item.chapters.clone_from(&old.chapters);

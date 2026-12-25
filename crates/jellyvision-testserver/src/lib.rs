@@ -305,6 +305,12 @@ impl State {
             ("GET", ["Items", _, "Similar"]) => {
                 page(self.pick(|i| i["Type"] == "Movie").into_iter().skip(40).take(12).collect())
             }
+            ("GET", ["Items", id, "LocalTrailers"]) => {
+                json!(self.pick(|i| i["OwnerId"] == *id && i["Type"] == "Trailer"))
+            }
+            ("GET", ["Items", id, "SpecialFeatures"]) => {
+                json!(self.pick(|i| i["OwnerId"] == *id && i["Type"] == "Video"))
+            }
             ("POST", ["Items", id, "PlaybackInfo"]) => {
                 let mut source = self.pick(|i| i["Id"] == *id).pop()?["MediaSources"][0].clone();
                 let session = format!("session{}", self.sessions.fetch_add(1, Ordering::SeqCst) + 1);
@@ -571,6 +577,28 @@ fn catalogue(movies: usize) -> Vec<Value> {
             }));
         }
         all.push(film);
+    }
+    // One film with everything, and one that only knows where a trailer is.
+    if movies > 3 {
+        for (n, (name, kind, extra)) in [
+            ("Theatrical Trailer", "Trailer", "Trailer"),
+            ("Building the Lighthouse", "Video", "BehindTheScenes"),
+            ("The Other Ending", "Video", "DeletedScene"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("extra{n}");
+            let extra = json!({
+                "Type": kind, "ExtraType": extra, "OwnerId": "movie00001", "MediaSources": sources(&id),
+                "RunTimeTicks": (140 + n as i64 * 95) * TICKS, "People": [],
+            });
+            all.push(with(common(&id, name, n + 5), extra));
+        }
+        all[2]["RemoteTrailers"] = json!([
+            { "Url": "file:///C:/Windows/notepad.exe", "Name": "Not one" },
+            { "Url": "https://example.com/trailer", "Name": "Trailer" },
+        ]);
     }
     for s in 0..36 {
         let series = format!("series{s:03}");

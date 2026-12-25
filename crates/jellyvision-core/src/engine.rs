@@ -174,6 +174,8 @@ pub struct Detail {
     pub seasons: Vec<Item>,
     pub episodes: Vec<Item>,
     pub similar: Vec<Item>,
+    /// Trailers and bonus features on the server.
+    pub extras: Vec<Item>,
     /// What is in a collection, or what a person had a part in. `None` until that is known.
     pub titles: Option<Vec<Item>>,
 }
@@ -935,7 +937,15 @@ impl Shared {
                 _ => None,
             }
         };
-        let (similar, titles, children) = tokio::join!(similar, titles, async {
+        let extras = async {
+            match kind {
+                ItemKind::Movie | ItemKind::Series | ItemKind::Season | ItemKind::Episode => {
+                    Some(self.client.extras(&id).await)
+                }
+                _ => None,
+            }
+        };
+        let (similar, titles, extras, children) = tokio::join!(similar, titles, extras, async {
             match &series {
                 Some(s) => Some(tokio::join!(self.client.seasons(s), self.client.episodes(s))),
                 None => None,
@@ -948,7 +958,7 @@ impl Shared {
             }
             _ => None,
         };
-        for (list, items) in [("similar", similar), ("titles", titles)] {
+        for (list, items) in [("similar", similar), ("titles", titles), ("extras", extras)] {
             if let Some(items) = items.and_then(|i| self.heard(i)) {
                 self.put_list(format!("{list}/{id}"), items).await;
             }
@@ -988,6 +998,7 @@ impl Shared {
                 episodes: children(ItemKind::Episode)?,
                 similar: s.list(&format!("similar/{id}"))?.unwrap_or_default(),
                 titles: s.list(&format!("titles/{id}"))?,
+                extras: s.list(&format!("extras/{id}"))?.unwrap_or_default(),
                 item,
             }))
         })
