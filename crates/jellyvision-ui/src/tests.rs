@@ -714,6 +714,29 @@ fn trailers_play_and_extras_have_a_shelf() {
 }
 
 #[test]
+fn a_library_is_narrowed_down_and_stays_so() {
+    let mut t = Test::home();
+    t.click("rail-page-library-library-movies");
+    let cards = |t: &Test| t.rt.state.shelf.as_ref().map_or(0, |s| s.cards.len());
+    t.until("the whole library", |t| cards(t) == 300 && t.rt.state.shelf.as_ref().is_some_and(|s| !s.syncing));
+    t.click("filters");
+    t.click("genre-Drama");
+    t.until("dramas", |t| (1..300).contains(&cards(t)));
+    let dramas = cards(&t);
+    t.click("decade-2010");
+    t.until("fewer", |t| cards(t) < dramas);
+    let few = cards(&t);
+    t.click("genre-Drama");
+    t.until("more again", |t| cards(t) > few);
+    t.click("rail-page-home");
+    t.click("rail-page-library-library-movies");
+    t.until("the library as it was", |t| cards(t) > few && cards(t) < 300);
+    assert!(t.says("Filters (1)"));
+    t.click("filters-clear");
+    t.until("everything", |t| cards(t) == 300);
+}
+
+#[test]
 fn chapters_can_be_picked_and_stepped_through() {
     let mut t = Test::home();
     t.play_next_up();

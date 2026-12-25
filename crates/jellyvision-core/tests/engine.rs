@@ -83,7 +83,7 @@ impl App {
     }
 
     fn whole_library(&self, id: &str, size: usize) -> Arc<[Card]> {
-        self.engine.send(Command::Library { id: id.into(), sort: Sort::Name, filter: Filter::All });
+        self.engine.send(Command::Library { id: id.into(), view: View::default() });
         self.wait("the library", |e| match e {
             Event::Library { cards, syncing: false, .. } if cards.len() == size => Some(cards.clone()),
             _ => None,
@@ -126,7 +126,7 @@ fn everything_seen_once_is_there_at_the_next_start_without_the_server() {
     let start = Instant::now();
     let cached = app.wait("cached home", |e| if let Event::Home(rows) = e { Some(rows.clone()) } else { None });
     assert_eq!(cached, rows);
-    app.engine.send(Command::Library { id: "library-movies".into(), sort: Sort::Name, filter: Filter::All });
+    app.engine.send(Command::Library { id: "library-movies".into(), view: View::default() });
     let offline =
         app.wait("cached library", |e| if let Event::Library { cards, .. } = e { Some(cards.clone()) } else { None });
     assert_eq!(offline, cards);

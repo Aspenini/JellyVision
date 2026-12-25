@@ -6,7 +6,7 @@ use jellyvision_api::{
     ApiError, AuthResult, Client, Device, ImageRef, Item, ItemKind, MediaSegment, MediaSource, MediaStream, PlayMethod,
     PlaybackReport, Streams, UserData, normalize_server_url, seconds_to_ticks,
 };
-use jellyvision_cache::{Artwork, CacheError, Card, Filter, PendingMark, Sort, Store, sync};
+use jellyvision_cache::{Artwork, CacheError, Card, Facets, PendingMark, Store, View, sync};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
@@ -36,8 +36,7 @@ pub enum Command {
     Home,
     Library {
         id: String,
-        sort: Sort,
-        filter: Filter,
+        view: View,
     },
     Detail(String),
     Search(String),
@@ -245,9 +244,9 @@ pub enum Event {
     Home(Vec<HomeRow>),
     Library {
         id: String,
-        sort: Sort,
-        filter: Filter,
+        view: View,
         cards: Arc<[Card]>,
+        facets: Arc<Facets>,
         syncing: bool,
     },
     Detail(Box<Detail>),
@@ -708,8 +707,8 @@ impl Session {
         let shared = self.shared.clone();
         match command {
             Command::Home => self.home.run(async move { shared.home().await }),
-            Command::Library { id, sort, filter } => {
-                self.library.run(async move { shared.library(id, sort, filter).await });
+            Command::Library { id, view } => {
+                self.library.run(async move { shared.library(id, view).await });
             }
             Command::Detail(id) => self.detail.run(async move { shared.detail(id).await }),
             Command::Search(query) => self.search.run(async move { shared.search(query).await }),
@@ -877,18 +876,25 @@ impl Shared {
     }
 
     /// Stays with the page for as long as it is open, sending it again as the sync fills it in.
-    async fn library(&self, id: String, sort: Sort, filter: Filter) {
+    async fn library(&self, id: String, view: View) {
         let (mut version, mut syncing) = (self.library_version.subscribe(), self.syncing.subscribe());
         let mut last: Option<(Arc<[Card]>, bool)> = None;
+        let mut facets: Option<Arc<Facets>> = None;
         loop {
             version.borrow_and_update();
             let busy = *syncing.borrow_and_update();
-            let library = id.clone();
-            let Some(cards) = self.db(move |s| s.cards(&library, sort, filter)).await else { return };
+            let (library, wanted) = (id.clone(), view.clone());
+            let Some(cards) = self.db(move |s| s.cards(&library, &wanted)).await else { return };
             let cards: Arc<[Card]> = cards.into();
             if last.as_ref().is_none_or(|(c, b)| *c != cards || *b != busy) {
-                self.out.send(Event::Library { id: id.clone(), sort, filter, cards: cards.clone(), syncing: busy });
-                last = Some((cards, busy));
+                // They change with the library, but it is no matter if that shows a little late.
+                if facets.is_none() || !busy {
+                    let library = id.clone();
+                    facets = self.db(move |s| s.facets(&library)).await.map(Arc::new).or(facets);
+                }
+                let facets = facets.clone().unwrap_or_default();
+                last = Some((cards.clone(), busy));
+                self.out.send(Event::Library { id: id.clone(), view: view.clone(), cards, facets, syncing: busy });
             }
             // A first sync stores a page several times a second; redrawing the grid needn't keep up.
             tokio::time::sleep(Duration::from_millis(400)).await;

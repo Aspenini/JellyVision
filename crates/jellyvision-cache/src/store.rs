@@ -67,6 +67,7 @@ pub enum Sort {
     Added,
     Year,
     Rating,
+    Length,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -74,8 +75,35 @@ pub enum Filter {
     #[default]
     All,
     Unwatched,
+    Watched,
+    /// Begun and not finished.
+    Started,
     Favorites,
 }
+
+/// What of a library to show, and in what order.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct View {
+    pub sort: Sort,
+    /// The other way round than usual, which is A to Z, and newest, best and longest first.
+    pub reversed: bool,
+    pub filter: Filter,
+    pub genre: Option<String>,
+    /// Its first year.
+    pub decade: Option<i32>,
+    pub age_rating: Option<String>,
+}
+
+/// What there is in a library to narrow it down by.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Facets {
+    pub genres: Vec<String>,
+    pub decades: Vec<i32>,
+    pub age_ratings: Vec<String>,
+}
+
+// Episodes and seasons live in the same table but belong to their series' page.
+const TITLES: &str = "library = ?1 AND kind NOT IN ('Season', 'Episode')";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncState {
@@ -257,27 +285,54 @@ impl Store {
         Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
     }
 
-    /// A whole library as posters, in order.
-    pub fn cards(&self, library: &str, sort: Sort, filter: Filter) -> Result<Vec<Card>, CacheError> {
-        let order = match sort {
-            Sort::Name => "sort_name",
-            Sort::Added => "created DESC, sort_name",
-            Sort::Year => "year IS NULL, year DESC, sort_name",
-            Sort::Rating => "rating IS NULL, rating DESC, sort_name",
+    /// A library as posters, in order.
+    pub fn cards(&self, library: &str, view: &View) -> Result<Vec<Card>, CacheError> {
+        let (key, down) = match view.sort {
+            Sort::Name => ("sort_name", false),
+            Sort::Added => ("created", true),
+            Sort::Year => ("year", true),
+            Sort::Rating => ("rating", true),
+            Sort::Length => ("json_extract(json, '$.RunTimeTicks')", true),
         };
-        let only = match filter {
+        let direction = if down != view.reversed { "DESC" } else { "ASC" };
+        let only = match view.filter {
             Filter::All => "",
             Filter::Unwatched => "AND played = 0",
+            Filter::Watched => "AND played = 1",
+            Filter::Started => "AND played = 0 AND json_extract(json, '$.UserData.PlaybackPositionTicks') > 0",
             Filter::Favorites => "AND favorite = 1",
         };
-        // Episodes and seasons live in the same table but belong to their series' page.
+        // Those that don't say go last, whichever way it is sorted.
         let sql = format!(
-            "SELECT {CARD} FROM items WHERE library = ?1 AND kind NOT IN ('Season', 'Episode') {only} ORDER BY {order}"
+            "SELECT {CARD} FROM items WHERE {TITLES} {only}
+             AND (?2 IS NULL OR EXISTS (SELECT 1 FROM json_each(items.json, '$.Genres') WHERE value = ?2))
+             AND (?3 IS NULL OR year BETWEEN ?3 AND ?3 + 9)
+             AND (?4 IS NULL OR json_extract(json, '$.OfficialRating') = ?4)
+             ORDER BY {key} IS NULL, {key} {direction}, sort_name"
         );
         let db = self.reader();
         let mut query = db.prepare_cached(&sql)?;
-        let cards = query.query_map([library], card)?.collect::<Result<_, _>>()?;
-        Ok(cards)
+        let cards = query.query_map(params![library, view.genre, view.decade, view.age_rating], card)?;
+        Ok(cards.collect::<Result<_, _>>()?)
+    }
+
+    pub fn facets(&self, library: &str) -> Result<Facets, CacheError> {
+        fn all<T: rusqlite::types::FromSql>(db: &Connection, sql: &str, library: &str) -> rusqlite::Result<Vec<T>> {
+            db.prepare_cached(sql)?.query_map([library], |r| r.get(0))?.collect()
+        }
+        let db = self.reader();
+        let of_titles = |what: &str, order: &str| {
+            format!("SELECT DISTINCT {what} AS x FROM items WHERE {TITLES} AND x IS NOT NULL ORDER BY x {order}")
+        };
+        let genres = format!(
+            "SELECT DISTINCT genre.value AS x FROM items, json_each(items.json, '$.Genres') AS genre
+             WHERE {TITLES} ORDER BY x"
+        );
+        Ok(Facets {
+            genres: all(&db, &genres, library)?,
+            decades: all(&db, &of_titles("year / 10 * 10", "DESC"), library)?,
+            age_ratings: all(&db, &of_titles("json_extract(json, '$.OfficialRating')", ""), library)?,
+        })
     }
 
     /// A series' seasons or episodes, in order.
@@ -567,7 +622,7 @@ mod tests {
         s.put(&[full], Some("lib")).unwrap();
         s.put(&[item("1", "Film")], None).unwrap();
         assert_eq!(s.item("1").unwrap().unwrap().taglines, ["In space"]);
-        assert_eq!(s.cards("lib", Sort::Name, Filter::All).unwrap().len(), 1);
+        assert_eq!(s.cards("lib", &View::default()).unwrap().len(), 1);
     }
 
     #[test]
@@ -576,16 +631,36 @@ mod tests {
         let mut a = item("a", "Alpha");
         a.production_year = Some(1990);
         a.user_data.played = true;
+        a.genres = vec!["Drama".into(), "Science Fiction".into()];
+        a.official_rating = Some("PG".into());
+        a.run_time_ticks = Some(100);
         let mut b = item("b", "Beta");
+        b.genres = vec!["Drama".into()];
+        b.run_time_ticks = Some(200);
+        b.user_data.playback_position_ticks = 5;
         b.production_year = Some(2020);
         b.user_data.is_favorite = true;
         s.put(&[b, a, item("c", "Gamma")], Some("lib")).unwrap();
-        let ids =
-            |sort, filter| -> String { s.cards("lib", sort, filter).unwrap().iter().map(|c| c.id.clone()).collect() };
+        let view = |v: View| -> String { s.cards("lib", &v).unwrap().iter().map(|c| c.id.clone()).collect() };
+        let ids = |sort, filter| view(View { sort, filter, ..View::default() });
         assert_eq!(ids(Sort::Name, Filter::All), "abc");
         assert_eq!(ids(Sort::Year, Filter::All), "bac");
         assert_eq!(ids(Sort::Name, Filter::Unwatched), "bc");
         assert_eq!(ids(Sort::Name, Filter::Favorites), "b");
+        assert_eq!(ids(Sort::Name, Filter::Started), "b");
+        assert_eq!(ids(Sort::Length, Filter::Watched), "a");
+        let year = View { sort: Sort::Year, reversed: true, ..View::default() };
+        assert_eq!(view(year), "abc", "the one without a year stays last");
+        assert_eq!(view(View { reversed: true, ..View::default() }), "cba");
+        assert_eq!(view(View { genre: Some("Drama".into()), ..View::default() }), "ab");
+        assert_eq!(view(View { genre: Some("Drama".into()), decade: Some(2020), ..View::default() }), "b");
+        assert_eq!(view(View { age_rating: Some("PG".into()), ..View::default() }), "a");
+        let facets = Facets {
+            genres: vec!["Drama".into(), "Science Fiction".into()],
+            decades: vec![2020, 1990],
+            age_ratings: vec!["PG".into()],
+        };
+        assert_eq!(s.facets("lib").unwrap(), facets);
     }
 
     #[test]

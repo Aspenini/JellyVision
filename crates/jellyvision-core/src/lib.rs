@@ -17,4 +17,4 @@ pub use engine::{
     SignInError, Subtitle, Tick, TickKind, Want,
 };
 pub use jellyvision_api::{self as api, ImageKind, ImageRef, Item, ItemKind};
-pub use jellyvision_cache::{Card, Filter, Sort};
+pub use jellyvision_cache::{Card, Facets, Filter, Sort, View};

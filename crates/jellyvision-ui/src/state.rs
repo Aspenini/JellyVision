@@ -5,8 +5,8 @@ use crate::theme::{Theme, theme};
 use crate::video::Video;
 use crate::watch::Watching;
 use jellyvision_core::{
-    Account, Card, Command, Config, Detail, Engine, Event, Filter, HomeRow, ImageRef, Item, ItemKind, Network,
-    Password, SignInError, Sort, api::UserData,
+    Account, Card, Command, Config, Detail, Engine, Event, Facets, HomeRow, ImageRef, Item, ItemKind, Network,
+    Password, SignInError, View, api::UserData,
 };
 use jellyvision_player::{Device, Preferences};
 use rune::{Key, KeyEvent, Live, TextEdit, Tx, Waker};
@@ -62,9 +62,9 @@ pub(crate) struct SignIn {
 
 pub(crate) struct Shelf {
     pub id: String,
-    pub sort: Sort,
-    pub filter: Filter,
+    pub view: View,
     pub cards: Arc<[Card]>,
+    pub facets: Arc<Facets>,
     pub syncing: bool,
     pub version: u64,
 }
@@ -100,6 +100,10 @@ pub struct Ui {
     pub(crate) home: Option<Vec<HomeRow>>,
     pub(crate) spotlight: Spotlight,
     pub(crate) shelf: Option<Shelf>,
+    /// How each library was last arranged.
+    pub(crate) views: HashMap<String, View>,
+    /// The library page shows all there is to filter by.
+    pub(crate) filtering: bool,
     pub(crate) detail: Option<Detail>,
     pub(crate) detail_failed: Option<String>,
     pub(crate) season: Option<String>,
@@ -147,6 +151,8 @@ impl Ui {
             home: None,
             spotlight: Spotlight::default(),
             shelf: None,
+            views: HashMap::new(),
+            filtering: false,
             detail: None,
             detail_failed: None,
             season: None,
@@ -255,9 +261,11 @@ impl Ui {
                 }
                 self.home = Some(rows);
             }
-            Event::Library { id, sort, filter, cards, syncing } => {
+            // An answer from before the last change to the filters says nothing any more.
+            Event::Library { id, view, .. } if self.views.get(&id).is_some_and(|v| *v != view) => return false,
+            Event::Library { id, view, cards, facets, syncing } => {
                 let version = self.shelf.as_ref().map_or(0, |s| s.version + 1);
-                self.shelf = Some(Shelf { id, sort, filter, cards, syncing, version });
+                self.shelf = Some(Shelf { id, view, cards, facets, syncing, version });
             }
             Event::Detail(detail) => {
                 // A late answer for a page that was left again.
@@ -423,9 +431,8 @@ impl Ui {
         let command = match self.page().clone() {
             Page::Home => Command::Home,
             Page::Library(id) => {
-                let same = self.shelf.as_ref().filter(|s| s.id == id);
-                let (sort, filter) = same.map_or_else(Default::default, |s| (s.sort, s.filter));
-                Command::Library { id, sort, filter }
+                let view = self.views.get(&id).cloned().unwrap_or_default();
+                Command::Library { id, view }
             }
             Page::Detail(id) => {
                 self.detail_failed = None;
@@ -437,13 +444,16 @@ impl Ui {
         self.engine.send(command);
     }
 
-    pub(crate) fn arrange(&mut self, sort: Sort, filter: Filter, tx: &mut Tx) {
+    pub(crate) fn arrange(&mut self, change: impl FnOnce(&mut View), tx: &mut Tx) {
         let Page::Library(id) = self.page().clone() else { return };
+        let mut view = self.views.get(&id).cloned().unwrap_or_default();
+        change(&mut view);
         if let Some(shelf) = &mut self.shelf {
-            (shelf.sort, shelf.filter) = (sort, filter);
+            shelf.view = view.clone();
         }
+        self.views.insert(id.clone(), view.clone());
         tx.scroll_to_instant(self.page().key(), 0.0, 0.0);
-        self.engine.send(Command::Library { id, sort, filter });
+        self.engine.send(Command::Library { id, view });
     }
 
     pub(crate) fn search_changed(&mut self) {
