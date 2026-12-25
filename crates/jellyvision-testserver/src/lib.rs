@@ -1,0 +1,443 @@
+//! A made-up Jellyfin server with invented films, painted posters and generated video.
+//!
+//! It answers the calls JellyVision makes, in the shapes the real one uses, and can pretend to
+//! lose its connection. It is for tests and for trying the app; it is not a server.
+
+#![forbid(unsafe_code)]
+
+mod paint;
+mod video;
+
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub const TOKEN: &str = "test-token";
+const MOVIES: &str = "library-movies";
+const SHOWS: &str = "library-shows";
+const TICKS: i64 = 10_000_000;
+
+pub struct Server {
+    state: Arc<State>,
+    address: String,
+}
+
+struct State {
+    online: AtomicBool,
+    /// Rejects the token, as after "sign out everywhere".
+    revoked: AtomicBool,
+    quick_connect_polls: AtomicUsize,
+    /// Method and path of every request, without the query.
+    log: Mutex<Vec<String>>,
+    bodies: Mutex<Vec<(String, Value)>>,
+    items: Mutex<Vec<Value>>,
+    marks: Mutex<Marks>,
+}
+
+#[derive(Default)]
+struct Marks {
+    favorites: HashSet<String>,
+    played: HashSet<String>,
+    positions: HashMap<String, i64>,
+}
+
+impl Server {
+    /// Port 0 picks a free one.
+    pub fn start(port: u16, movies: usize) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", port))?;
+        let address = format!("http://{}", listener.local_addr()?);
+        let items = catalogue(movies);
+        let mut marks = Marks::default();
+        for (n, percent) in [(3, 35), (8, 62), (14, 12), (21, 80)] {
+            if let Some(item) = items.iter().filter(|i| i["Type"] == "Movie").nth(n) {
+                let ticks = item["RunTimeTicks"].as_i64().unwrap_or(0) * percent / 100;
+                marks.positions.insert(text(&item["Id"]), ticks);
+            }
+        }
+        let state = Arc::new(State {
+            online: AtomicBool::new(true),
+            revoked: AtomicBool::new(false),
+            quick_connect_polls: AtomicUsize::new(0),
+            log: Mutex::default(),
+            bodies: Mutex::default(),
+            items: Mutex::new(items),
+            marks: Mutex::new(marks),
+        });
+        let shared = state.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let state = shared.clone();
+                std::thread::spawn(move || drop(serve(stream, &state)));
+            }
+        });
+        Ok(Self { state, address })
+    }
+
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// Offline, every connection is dropped without an answer.
+    pub fn set_online(&self, online: bool) {
+        self.state.online.store(online, Ordering::SeqCst);
+    }
+
+    pub fn revoke(&self) {
+        self.state.revoked.store(true, Ordering::SeqCst);
+    }
+
+    pub fn remove(&self, id: &str) {
+        self.state.items.lock().unwrap().retain(|i| i["Id"] != id);
+    }
+
+    pub fn is_favorite(&self, id: &str) -> bool {
+        self.state.marks.lock().unwrap().favorites.contains(id)
+    }
+
+    /// How many requests so far had this method and path start.
+    pub fn count(&self, start: &str) -> usize {
+        self.state.log.lock().unwrap().iter().filter(|l| l.starts_with(start)).count()
+    }
+
+    /// The JSON bodies posted to `path`, oldest first.
+    pub fn posted(&self, path: &str) -> Vec<Value> {
+        self.state.bodies.lock().unwrap().iter().filter(|(p, _)| p == path).map(|(_, b)| b.clone()).collect()
+    }
+}
+
+struct Request {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
+    body: Value,
+}
+
+fn serve(mut stream: TcpStream, state: &State) -> std::io::Result<()> {
+    if !state.online.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let mut first = line.split_whitespace().map(str::to_owned);
+    let (Some(method), Some(target)) = (first.next(), first.next()) else { return Ok(()) };
+    let mut headers = HashMap::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        match line.trim_end().split_once(": ") {
+            Some((k, v)) => drop(headers.insert(k.to_lowercase(), v.to_owned())),
+            None => break,
+        }
+    }
+    let mut body = vec![0; headers.get("content-length").and_then(|l| l.parse().ok()).unwrap_or(0)];
+    reader.read_exact(&mut body)?;
+    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    let query = query.split('&').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.into(), decode(v))).collect();
+    let request = Request {
+        method,
+        path: path.to_owned(),
+        query,
+        headers,
+        body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+    };
+    state.log.lock().unwrap().push(format!("{} {}", request.method, request.path));
+    if !request.body.is_null() {
+        state.bodies.lock().unwrap().push((request.path.clone(), request.body.clone()));
+    }
+
+    let known = request.headers.get("authorization").is_some_and(|a| a.contains(TOKEN));
+    let open = ["/System/Info/Public", "/QuickConnect/", "/Users/Authenticate"];
+    let allowed = known && !state.revoked.load(Ordering::SeqCst) || open.iter().any(|p| request.path.starts_with(p));
+    let wrong = request.path == "/Users/AuthenticateByName"
+        && (request.body["Username"] != "demo" || request.body["Pw"] != "demo");
+    if !allowed || wrong {
+        return reply(&mut stream, "401 Unauthorized", "text/plain", b"");
+    }
+    if request.path.starts_with("/Videos/") {
+        let id = request.path.split('/').nth(2).unwrap_or_default();
+        let ticks =
+            state.pick(|i| i["Id"] == id).first().and_then(|i| i["RunTimeTicks"].as_i64()).unwrap_or(600 * TICKS);
+        return video::serve(&mut stream, (ticks / TICKS) as usize, request.headers.get("range").map(String::as_str));
+    }
+    if request.path.contains("/Images/") {
+        let width = request.query.get("maxWidth").and_then(|w| w.parse().ok()).unwrap_or(300);
+        let part = |n| request.path.split('/').nth(n).unwrap_or_default();
+        return reply(&mut stream, "200 OK", "image/png", &paint::picture(part(2), part(4), width));
+    }
+    match state.answer(&request) {
+        Some(Value::Null) => reply(&mut stream, "204 No Content", "application/json", b""),
+        Some(answer) => reply(&mut stream, "200 OK", "application/json", answer.to_string().as_bytes()),
+        None => reply(&mut stream, "404 Not Found", "text/plain", b""),
+    }
+}
+
+fn reply(stream: &mut TcpStream, status: &str, kind: &str, body: &[u8]) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body)
+}
+
+fn decode(s: &str) -> String {
+    let mut out = Vec::new();
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        out.push(match b {
+            b'+' => b' ',
+            b'%' => {
+                let hex: String = bytes.by_ref().take(2).map(char::from).collect();
+                u8::from_str_radix(&hex, 16).unwrap_or(b'?')
+            }
+            b => b,
+        });
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn text(v: &Value) -> String {
+    v.as_str().unwrap_or_default().to_owned()
+}
+
+fn page(items: Vec<Value>) -> Value {
+    json!({ "TotalRecordCount": items.len(), "Items": items })
+}
+
+impl State {
+    fn answer(&self, r: &Request) -> Option<Value> {
+        let parts: Vec<&str> = r.path.trim_matches('/').split('/').collect();
+        let auth =
+            || json!({ "User": { "Id": "user1", "Name": "demo" }, "AccessToken": TOKEN, "ServerId": "testserver" });
+        Some(match (r.method.as_str(), parts.as_slice()) {
+            ("GET", ["System", "Info", "Public"]) => {
+                json!({ "Id": "testserver", "ServerName": "Living Room", "Version": "10.11.0" })
+            }
+            ("GET", ["QuickConnect", "Enabled"]) => json!(true),
+            ("POST", ["QuickConnect", "Initiate"]) => {
+                self.quick_connect_polls.store(0, Ordering::SeqCst);
+                json!({ "Code": "482913", "Secret": "qc-secret", "Authenticated": false })
+            }
+            ("GET", ["QuickConnect", "Connect"]) => {
+                let polls = self.quick_connect_polls.fetch_add(1, Ordering::SeqCst);
+                json!({ "Code": "482913", "Secret": "qc-secret", "Authenticated": polls >= 1 })
+            }
+            ("POST", ["Users", "AuthenticateWithQuickConnect"]) => auth(),
+            ("POST", ["Users", "AuthenticateByName"]) => auth(),
+            ("GET", ["UserViews"]) => page(vec![
+                json!({ "Id": MOVIES, "Name": "Films", "Type": "CollectionFolder", "CollectionType": "movies" }),
+                json!({ "Id": SHOWS, "Name": "Series", "Type": "CollectionFolder", "CollectionType": "tvshows" }),
+            ]),
+            ("GET", ["Items"]) => self.query(r),
+            ("GET", ["Items", "Latest"]) => {
+                let kind = if r.query.get("parentId").is_some_and(|p| p == MOVIES) { "Movie" } else { "Series" };
+                json!(self.pick(|i| i["Type"] == kind).into_iter().skip(5).take(20).collect::<Vec<_>>())
+            }
+            ("GET", ["Items", id]) => self.pick(|i| i["Id"] == *id).pop()?,
+            ("GET", ["Items", _, "Similar"]) => {
+                page(self.pick(|i| i["Type"] == "Movie").into_iter().skip(40).take(12).collect())
+            }
+            ("POST", ["Items", id, "PlaybackInfo"]) => {
+                let direct = r.body["EnableDirectPlay"] == true;
+                let mut source = self.pick(|i| i["Id"] == *id).pop()?["MediaSources"][0].clone();
+                source["SupportsDirectPlay"] = json!(direct);
+                source["TranscodingUrl"] = json!(format!("/videos/{id}/master.m3u8?PlaySessionId=session1"));
+                json!({ "MediaSources": [source], "PlaySessionId": "session1" })
+            }
+            ("GET", ["UserItems", "Resume"]) => page(self.pick(|i| i["UserData"]["PlaybackPositionTicks"] != 0)),
+            ("GET", ["Shows", "NextUp"]) => page(
+                self.pick(|i| i["Type"] == "Episode" && i["IndexNumber"] == 4 && i["ParentIndexNumber"] == 1)
+                    .into_iter()
+                    .take(8)
+                    .collect(),
+            ),
+            ("GET", ["Shows", id, what]) => {
+                let kind = if *what == "Seasons" { "Season" } else { "Episode" };
+                page(self.pick(|i| i["Type"] == kind && i["SeriesId"] == *id))
+            }
+            ("GET", ["MediaSegments", _]) => {
+                page(vec![json!({ "Type": "Intro", "StartTicks": 5 * TICKS, "EndTicks": 25 * TICKS })])
+            }
+            (method, [kind @ ("UserFavoriteItems" | "UserPlayedItems"), id]) => {
+                let mut marks = self.marks.lock().unwrap();
+                let set = if *kind == "UserFavoriteItems" { &mut marks.favorites } else { &mut marks.played };
+                if method == "POST" {
+                    set.insert((*id).into())
+                } else {
+                    set.remove(*id)
+                };
+                drop(marks);
+                self.pick(|i| i["Id"] == *id).pop()?["UserData"].clone()
+            }
+            ("POST", ["Sessions", "Playing", "Stopped"]) => {
+                let position = r.body["PositionTicks"].as_i64().unwrap_or(0);
+                self.marks.lock().unwrap().positions.insert(text(&r.body["ItemId"]), position);
+                Value::Null
+            }
+            ("POST", ["Sessions", ..]) => Value::Null,
+            _ => return None,
+        })
+    }
+
+    fn pick(&self, matches: impl Fn(&Value) -> bool) -> Vec<Value> {
+        let marks = self.marks.lock().unwrap();
+        let mut found = Vec::new();
+        for item in self.items.lock().unwrap().iter() {
+            let id = text(&item["Id"]);
+            let position = marks.positions.get(&id).copied().unwrap_or(0);
+            let mut item = item.clone();
+            item["UserData"] = json!({
+                "IsFavorite": marks.favorites.contains(&id),
+                "Played": marks.played.contains(&id),
+                "PlaybackPositionTicks": position,
+                "PlayedPercentage": item["RunTimeTicks"].as_i64().filter(|_| position > 0).map(|t| position as f64 * 100.0 / t as f64),
+            });
+            if matches(&item) {
+                found.push(item);
+            }
+        }
+        found
+    }
+
+    fn query(&self, r: &Request) -> Value {
+        let number = |k: &str| r.query.get(k).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        // Nothing here ever changes its save date, so a delta is always empty.
+        if r.query.contains_key("minDateLastSaved") || r.query.contains_key("minDateLastSavedForUser") {
+            return page(Vec::new());
+        }
+        let kinds = r.query.get("includeItemTypes").cloned().unwrap_or_default();
+        let all = self.pick(|i| kinds.split(',').any(|k| i["Type"] == k));
+        let total = all.len();
+        let items: Vec<_> = all.into_iter().skip(number("startIndex")).take(number("limit")).collect();
+        json!({ "Items": items, "TotalRecordCount": total })
+    }
+}
+
+/// The same films every time, so tests and renders can be compared.
+fn catalogue(movies: usize) -> Vec<Value> {
+    const FIRST: [&str; 20] = [
+        "Silent",
+        "Amber",
+        "Northern",
+        "Paper",
+        "Hollow",
+        "Electric",
+        "Distant",
+        "Velvet",
+        "Broken",
+        "Midnight",
+        "Glass",
+        "Wandering",
+        "Golden",
+        "Forgotten",
+        "Crimson",
+        "Restless",
+        "Salt",
+        "Winter",
+        "Lunar",
+        "Quiet",
+    ];
+    const SECOND: [&str; 17] = [
+        "Harbour",
+        "Orchard",
+        "Signal",
+        "Lanterns",
+        "Meridian",
+        "Cartographer",
+        "Tide",
+        "Observatory",
+        "Parade",
+        "Kingdom",
+        "Garden",
+        "Frequency",
+        "Horizon",
+        "Letters",
+        "Machine",
+        "Voyage",
+        "Embers",
+    ];
+    const GENRES: [&str; 8] =
+        ["Drama", "Adventure", "Science Fiction", "Mystery", "Comedy", "Thriller", "Fantasy", "Romance"];
+    const PLOT: &str = "When a lighthouse keeper finds a map to a town that no longer exists, an old promise pulls three \
+        strangers across a frozen coast. What waits at the end is not what any of them set out to find.";
+    let title = |n: usize| {
+        let name = format!("{} {}", FIRST[n % 20], SECOND[(n * 7 + n / 20) % 17]);
+        if n >= 340 { format!("{name} {}", n / 340 + 1) } else { name }
+    };
+    let people: Vec<Value> = ["Mara Lindqvist", "Tobias Okafor", "Ines Valcourt", "Jun Hayashida", "Petra Novak", "Elio Marchetti"]
+        .iter()
+        .enumerate()
+        .map(|(n, name)| json!({
+            "Id": format!("person{n}"), "Name": name, "Type": if n == 0 { "Director" } else { "Actor" },
+            "Role": if n == 0 { "" } else { ["Ada", "The Keeper", "Ruth", "Captain Voss", "Sam"][n - 1] }, "PrimaryImageTag": "p",
+        }))
+        .collect();
+    let sources = |id: &str| {
+        json!([{
+            "Id": id, "Name": "Original", "Container": "mkv", "Size": 24_500_000_000i64, "Bitrate": 32_000_000,
+            "SupportsDirectPlay": true, "SupportsTranscoding": true,
+            "MediaStreams": [
+                { "Type": "Video", "Index": 0, "Codec": "hevc", "Width": 3840, "Height": 2160, "VideoRangeType": "HDR10", "DisplayTitle": "4K HEVC HDR10" },
+                { "Type": "Audio", "Index": 1, "Codec": "eac3", "Channels": 6, "Language": "eng", "DisplayTitle": "English - Dolby Digital+ 5.1", "IsDefault": true },
+                { "Type": "Subtitle", "Index": 2, "Codec": "subrip", "Language": "eng", "DisplayTitle": "English - SUBRIP" }
+            ]
+        }])
+    };
+    let common = |id: &str, name: &str, n: usize| {
+        json!({
+            "Id": id, "Name": name, "SortName": name.to_lowercase(), "Overview": PLOT,
+            "Genres": [GENRES[n % 8], GENRES[(n * 3 + 1) % 8]], "ProductionYear": 2026 - (n * 5 % 40),
+            "CommunityRating": 6.0 + (n * 7 % 35) as f64 / 10.0, "OfficialRating": (["PG-13", "R", "PG", "TV-14"][n % 4]),
+            "DateCreated": format!("2026-{:02}-{:02}T12:00:00.0000000Z", 12 - n / 28 % 12, 28 - n % 28),
+            "ImageTags": { "Primary": "t1", "Thumb": "t1" }, "BackdropImageTags": ["b1"], "People": people,
+        })
+    };
+    let with = |mut item: Value, extra: Value| {
+        if let (Some(item), Value::Object(extra)) = (item.as_object_mut(), extra) {
+            item.extend(extra);
+        }
+        item
+    };
+    let mut all = Vec::new();
+    for n in 0..movies {
+        let id = format!("movie{n:05}");
+        let extra = json!({
+            "Type": "Movie", "RunTimeTicks": (80 + n as i64 * 13 % 75) * 60 * TICKS, "Taglines": ["Some maps lead home."],
+            "MediaSources": sources(&id),
+        });
+        all.push(with(common(&id, &title(n), n), extra));
+    }
+    for s in 0..36 {
+        let series = format!("series{s:03}");
+        let name = title(s * 9 + 211);
+        all.push(with(
+            common(&series, &name, s + 3),
+            json!({ "Type": "Series", "Status": "Continuing", "ChildCount": 2 }),
+        ));
+        for season in 1..=2 {
+            let season_id = format!("{series}s{season}");
+            let season_name = format!("Season {season}");
+            all.push(json!({
+                "Id": season_id, "Name": season_name, "Type": "Season", "SeriesId": series, "SeriesName": name,
+                "IndexNumber": season, "ImageTags": { "Primary": "t1" },
+            }));
+            for episode in 1..=8 {
+                let id = format!("{season_id}e{episode}");
+                let title = title(s * 31 + season * 11 + episode);
+                let extra = json!({
+                    "Type": "Episode", "SeriesId": series, "SeriesName": name, "SeasonId": season_id, "SeasonName": season_name,
+                    "IndexNumber": episode, "ParentIndexNumber": season, "RunTimeTicks": (42 + episode as i64) * 60 * TICKS,
+                    "ParentBackdropItemId": series, "ParentBackdropImageTags": ["b1"], "SeriesPrimaryImageTag": "t1",
+                    "BackdropImageTags": [], "MediaSources": sources(&id),
+                });
+                all.push(with(common(&id, &title, episode + s), extra));
+            }
+        }
+    }
+    all
+}

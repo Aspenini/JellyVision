@@ -1,0 +1,188 @@
+//! Plays generated test pictures through the real libmpv, with no window and no sound.
+//! Skipped, saying so, where libmpv isn't installed.
+
+use jellyvision_player::{
+    FrameSink, Media, MemoryFrame, MpvPlayer, Options, Phase, Player, PlayerError, Status, TrackKind,
+};
+use std::io::{BufRead, BufReader, Write};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct Sink {
+    last: Mutex<Option<(u32, u32, Vec<u8>)>>,
+    frames: std::sync::atomic::AtomicUsize,
+}
+
+impl FrameSink for Sink {
+    fn memory(&self, f: MemoryFrame) {
+        *self.last.lock().unwrap() = Some((f.width, f.height, f.pixels));
+        self.frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn clear(&self) {
+        *self.last.lock().unwrap() = None;
+    }
+}
+
+fn player() -> Option<(MpvPlayer, Arc<Sink>)> {
+    let sink = Arc::new(Sink::default());
+    match MpvPlayer::new(sink.clone(), Arc::new(|| {}), &Options { silent: true }) {
+        Ok(mut p) => {
+            p.set_output_size(320, 180);
+            Some((p, sink))
+        }
+        Err(PlayerError::NotInstalled) => {
+            eprintln!("skipped: libmpv isn't installed");
+            None
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+fn wait(p: &MpvPlayer, what: &str, ok: impl Fn(&Status) -> bool) -> Status {
+    let start = Instant::now();
+    loop {
+        let s = p.status();
+        if ok(&s) {
+            return s;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "waited too long for {what}: {s:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn media(source: &str) -> Media {
+    Media { url: format!("av://lavfi:{source}"), ..Default::default() }
+}
+
+#[test]
+fn a_video_plays_draws_pauses_and_seeks() {
+    let Some((mut p, sink)) = player() else { return };
+    p.load(&media("color=c=red:size=320x180:rate=30:duration=20"));
+    wait(&p, "playback", |s| s.phase == Phase::Playing && s.time > 0.2);
+    let (w, h, pixels) = sink.last.lock().unwrap().clone().expect("a frame was drawn");
+    assert_eq!((w, h), (320, 180));
+    let middle = &pixels[(90 * 320 + 160) * 4..][..3];
+    assert!(middle[2] > 200 && middle[0] < 60 && middle[1] < 60, "red, blue first: {middle:?}");
+
+    p.set_paused(true);
+    let paused = wait(&p, "pause", |s| s.paused);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!((p.status().time - paused.time).abs() < 0.1, "time stands still while paused");
+
+    p.stop();
+    assert_eq!(p.status().phase, Phase::Idle);
+    assert!(sink.last.lock().unwrap().is_none());
+}
+
+#[test]
+fn a_file_that_cannot_play_says_why() {
+    let Some((mut p, _)) = player() else { return };
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/none.mkv", server.local_addr().unwrap());
+    let answer = std::thread::spawn(move || {
+        let (mut stream, _) = server.accept().unwrap();
+        // Read the request first: closing with it unread would reset the connection instead.
+        BufReader::new(stream.try_clone().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .take_while(|l| !l.is_empty())
+            .for_each(drop);
+        stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    p.load(&Media { url, ..Default::default() });
+    answer.join().unwrap();
+    let s = wait(&p, "failure", |s| matches!(s.phase, Phase::Failed(_)));
+    assert!(matches!(s.phase, Phase::Failed(why) if !why.is_empty()));
+}
+
+#[test]
+fn volume_and_mute_belong_to_the_user_not_the_video() {
+    let Some((mut p, _)) = player() else { return };
+    p.set_volume(40.0);
+    p.set_muted(true);
+    p.load(&media("color=size=64x64:duration=5"));
+    let s = wait(&p, "playback", |s| s.phase == Phase::Playing);
+    assert_eq!((s.volume, s.muted), (40.0, true));
+    p.select(TrackKind::Subtitle, None);
+}
+
+/// Frames delivered in video memory hold the right picture the right way up.
+#[cfg(windows)]
+#[test]
+fn shared_textures_carry_the_picture_on_the_gpu() {
+    use jellyvision_player::SharedFrame;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    use windows::core::Interface;
+
+    struct GpuSink(Mutex<Option<SharedFrame>>, (i32, u32));
+    impl FrameSink for GpuSink {
+        fn memory(&self, _: MemoryFrame) {}
+        fn adapter(&self) -> Option<(i32, u32)> {
+            Some(self.1)
+        }
+        fn shared(&self, f: SharedFrame) {
+            if let Some(old) = self.0.lock().unwrap().replace(f) {
+                (old.release)();
+            }
+        }
+        fn clear(&self) {}
+    }
+
+    // SAFETY: Direct3D calls with checked results on live objects.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().unwrap();
+        let adapter = factory.EnumAdapters1(0).unwrap();
+        let luid = adapter.GetDesc1().unwrap().AdapterLuid;
+        let sink = Arc::new(GpuSink(Mutex::new(None), (luid.HighPart, luid.LowPart)));
+        let Ok(mut p) = MpvPlayer::new(sink.clone(), Arc::new(|| {}), &Options { silent: true }) else { return };
+        if !p.on_gpu() {
+            eprintln!("skipped: this graphics driver can't share textures with OpenGL");
+            return;
+        }
+        p.set_output_size(320, 180);
+        // Red above, blue below.
+        p.load(&media("color=c=red:size=320x180:rate=30:duration=20,drawbox=y=90:h=90:c=blue:t=fill"));
+        wait(&p, "playback", |s| s.time > 0.5);
+        p.set_paused(true);
+        std::thread::sleep(Duration::from_millis(200));
+        let frame = sink.0.lock().unwrap().take().expect("a frame arrived");
+        assert_eq!((frame.width, frame.height), (320, 180));
+
+        let (mut device, mut context) = (None, None);
+        D3D11CreateDevice(
+            &adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            Default::default(),
+            Default::default(),
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+        .unwrap();
+        let (device, context): (ID3D11Device1, _) = (device.unwrap().cast().unwrap(), context.unwrap());
+        let handle = HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&frame.handle));
+        let shared: ID3D11Texture2D = device.OpenSharedResource1(handle).unwrap();
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        shared.GetDesc(&mut desc);
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.MiscFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut staging = None;
+        device.CreateTexture2D(&desc, None, Some(&mut staging)).unwrap();
+        let staging = staging.unwrap();
+        context.CopyResource(&staging, &shared);
+        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+        context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).unwrap();
+        let bgr = |y: usize| *map.pData.cast::<u8>().add(y * map.RowPitch as usize + 160 * 4).cast::<[u8; 3]>();
+        let (top, bottom) = (bgr(20), bgr(160));
+        assert!(top[2] > 200 && top[0] < 60, "red on top: {top:?}");
+        assert!(bottom[0] > 200 && bottom[2] < 60, "blue below: {bottom:?}");
+    }
+}

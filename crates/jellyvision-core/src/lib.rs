@@ -1,0 +1,19 @@
+//! JellyVision's logic, without its looks: settings, the signed-in account, and the background
+//! engine that keeps cached pages and the server in step.
+//!
+//! The UI sends a [`Command`] and carries on; answers arrive as [`Event`]s. Nothing here draws,
+//! and nothing here is ever waited for by the UI thread.
+
+#![forbid(unsafe_code)]
+
+mod art;
+mod config;
+mod engine;
+mod relay;
+
+pub use config::{Account, Config, Dirs, Quality, SecretStore, ThemeName};
+pub use engine::{
+    Command, Detail, Engine, Event, HomeRow, HomeRowKind, Network, Password, Playback, SignInError, Tick, TickKind,
+};
+pub use jellyvision_api::{self as api, ImageKind, ImageRef, Item, ItemKind};
+pub use jellyvision_cache::{Card, Filter, Sort};

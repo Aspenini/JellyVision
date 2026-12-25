@@ -1,0 +1,567 @@
+use crate::CacheError;
+use jellyvision_api::{Item, ItemKind, UserData};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// Bump when a table changes shape. The store is only a cache, so an old one is rebuilt rather
+/// than migrated.
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE items (
+    rowid        INTEGER PRIMARY KEY,
+    id           TEXT NOT NULL UNIQUE,
+    library      TEXT,
+    kind         TEXT NOT NULL,
+    name         TEXT NOT NULL,
+    sort_name    TEXT NOT NULL,
+    series_id    TEXT,
+    season_id    TEXT,
+    season_no    INTEGER,
+    episode_no   INTEGER,
+    year         INTEGER,
+    rating       REAL,
+    created      TEXT,
+    favorite     INTEGER NOT NULL,
+    played       INTEGER NOT NULL,
+    json         TEXT NOT NULL
+);
+CREATE INDEX items_library_name ON items(library, sort_name);
+CREATE INDEX items_library_created ON items(library, created);
+CREATE INDEX items_series ON items(series_id, kind, season_no, episode_no);
+
+CREATE VIRTUAL TABLE items_fts USING fts5(
+    name, series, genres, overview, tokenize = 'unicode61 remove_diacritics 2', prefix = '2 3'
+);
+CREATE TRIGGER items_gone AFTER DELETE ON items BEGIN
+    DELETE FROM items_fts WHERE rowid = old.rowid;
+END;
+
+-- Ordered lists the server decides: home rows, similar titles, library views.
+CREATE TABLE lists (name TEXT PRIMARY KEY, ids TEXT NOT NULL);
+CREATE TABLE sync (library TEXT PRIMARY KEY, cursor TEXT, loaded INTEGER NOT NULL, complete INTEGER NOT NULL);
+-- Marks made while the server was away, one per item and kind: the last one wins.
+CREATE TABLE marks (item TEXT NOT NULL, mark TEXT NOT NULL, value INTEGER NOT NULL, PRIMARY KEY (item, mark));
+";
+
+/// The columns a poster needs, read without parsing the whole entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Card {
+    pub id: String,
+    pub name: String,
+    pub year: Option<i32>,
+    pub kind: ItemKind,
+    pub poster: Option<String>,
+    pub favorite: bool,
+    pub played: bool,
+    pub unplayed: Option<i32>,
+    pub progress: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Sort {
+    #[default]
+    Name,
+    Added,
+    Year,
+    Rating,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Filter {
+    #[default]
+    All,
+    Unwatched,
+    Favorites,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncState {
+    /// Server time up to which changes are known; what the next incremental sync asks from.
+    pub cursor: Option<String>,
+    /// How many items a first load that was cut short had already stored.
+    pub loaded: usize,
+    pub complete: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingMark {
+    Favorite,
+    Played,
+}
+
+impl PendingMark {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Favorite => "favorite",
+            Self::Played => "played",
+        }
+    }
+}
+
+/// One user's copy of one server's library.
+///
+/// Reads and writes use separate connections: with write-ahead logging a page of the grid never
+/// waits for a sync that is storing thousands of items.
+pub struct Store {
+    write: Mutex<Connection>,
+    read: Mutex<Connection>,
+}
+
+fn open(path: &Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open(path)?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    // Losing the last seconds of a cache to a power cut is fine; an fsync per write isn't.
+    db.pragma_update(None, "synchronous", "NORMAL")?;
+    db.pragma_update(None, "cache_size", -8192)?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(db)
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self, CacheError> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut write = open(path)?;
+        let version: i64 = write.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version != SCHEMA_VERSION {
+            let tx = write.transaction()?;
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS items; DROP TABLE IF EXISTS items_fts; DROP TABLE IF EXISTS lists;
+                 DROP TABLE IF EXISTS sync; DROP TABLE IF EXISTS marks;",
+            )?;
+            tx.execute_batch(SCHEMA)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+        }
+        Ok(Self { read: Mutex::new(open(path)?), write: Mutex::new(write) })
+    }
+
+    fn reader(&self) -> MutexGuard<'_, Connection> {
+        self.read.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn writer(&self) -> MutexGuard<'_, Connection> {
+        self.write.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Stores `items`, replacing older copies. `library` is the library they were listed in; an
+    /// item that arrives without one (from a home row, say) keeps the library it is known by.
+    pub fn put(&self, items: &[Item], library: Option<&str>) -> Result<(), CacheError> {
+        let mut db = self.writer();
+        let tx = db.transaction()?;
+        {
+            let mut old = tx.prepare_cached("SELECT rowid, json FROM items WHERE id = ?1")?;
+            let mut put = tx.prepare_cached(
+                "INSERT INTO items (id, library, kind, name, sort_name, series_id, season_id, season_no,
+                     episode_no, year, rating, created, favorite, played, json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 ON CONFLICT(id) DO UPDATE SET
+                     library = coalesce(excluded.library, library), kind = excluded.kind,
+                     name = excluded.name, sort_name = excluded.sort_name,
+                     series_id = excluded.series_id, season_id = excluded.season_id,
+                     season_no = excluded.season_no, episode_no = excluded.episode_no,
+                     year = excluded.year, rating = excluded.rating,
+                     created = coalesce(excluded.created, created), favorite = excluded.favorite,
+                     played = excluded.played, json = excluded.json
+                 RETURNING rowid",
+            )?;
+            let mut unindex = tx.prepare_cached("DELETE FROM items_fts WHERE rowid = ?1")?;
+            let mut index = tx.prepare_cached(
+                "INSERT INTO items_fts (rowid, name, series, genres, overview) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for item in items.iter().filter(|i| !i.id.is_empty()) {
+                let before: Option<(i64, String)> =
+                    old.query_row([&item.id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+                let before = match before {
+                    Some((row, json)) => Some((row, serde_json::from_str::<Item>(&json)?)),
+                    None => None,
+                };
+                let merged = keep_details(item, before.as_ref().map(|(_, i)| i));
+                let (season, episode) = numbers(&merged);
+                let rowid: i64 = put.query_row(
+                    params![
+                        merged.id,
+                        library,
+                        merged.kind.as_str(),
+                        merged.name,
+                        sort_name(&merged),
+                        merged.series_id,
+                        merged.season_id,
+                        season,
+                        episode,
+                        merged.production_year,
+                        merged.community_rating,
+                        merged.date_created,
+                        merged.user_data.is_favorite,
+                        merged.user_data.played,
+                        serde_json::to_string(&merged)?,
+                    ],
+                    |r| r.get(0),
+                )?;
+                // Most updates are watched state: leave the index alone unless its words changed.
+                let stale = before.as_ref().is_none_or(|(_, b)| {
+                    b.name != merged.name
+                        || b.series_name != merged.series_name
+                        || b.genres != merged.genres
+                        || b.overview != merged.overview
+                });
+                if stale && merged.kind != ItemKind::Season {
+                    if before.is_some() {
+                        unindex.execute([rowid])?;
+                    }
+                    index.execute(params![
+                        rowid,
+                        merged.name,
+                        merged.series_name,
+                        merged.genres.join(" "),
+                        merged.overview
+                    ])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn item(&self, id: &str) -> Result<Option<Item>, CacheError> {
+        let db = self.reader();
+        let json: Option<String> =
+            db.prepare_cached("SELECT json FROM items WHERE id = ?1")?.query_row([id], |r| r.get(0)).optional()?;
+        Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
+    }
+
+    /// A whole library as posters, in order.
+    pub fn cards(&self, library: &str, sort: Sort, filter: Filter) -> Result<Vec<Card>, CacheError> {
+        let order = match sort {
+            Sort::Name => "sort_name",
+            Sort::Added => "created DESC, sort_name",
+            Sort::Year => "year IS NULL, year DESC, sort_name",
+            Sort::Rating => "rating IS NULL, rating DESC, sort_name",
+        };
+        let only = match filter {
+            Filter::All => "",
+            Filter::Unwatched => "AND played = 0",
+            Filter::Favorites => "AND favorite = 1",
+        };
+        // Episodes and seasons live in the same table but belong to their series' page.
+        let sql = format!(
+            "SELECT {CARD} FROM items WHERE library = ?1 AND kind NOT IN ('Season', 'Episode') {only} ORDER BY {order}"
+        );
+        let db = self.reader();
+        let mut query = db.prepare_cached(&sql)?;
+        let cards = query.query_map([library], card)?.collect::<Result<_, _>>()?;
+        Ok(cards)
+    }
+
+    /// A series' seasons or episodes, in order.
+    pub fn children(&self, series: &str, kind: ItemKind) -> Result<Vec<Item>, CacheError> {
+        let db = self.reader();
+        let mut query = db.prepare_cached(
+            "SELECT json FROM items WHERE series_id = ?1 AND kind = ?2 ORDER BY season_no, episode_no",
+        )?;
+        entries(query.query_map(params![series, kind.as_str()], |r| r.get(0))?)
+    }
+
+    /// Forgets a series' stored children that `keep` no longer lists.
+    pub fn retain_children(&self, series: &str, kind: ItemKind, keep: &[Item]) -> Result<(), CacheError> {
+        let ids: Vec<&str> = keep.iter().map(|i| i.id.as_str()).collect();
+        self.writer().execute(
+            "DELETE FROM items WHERE series_id = ?1 AND kind = ?2
+             AND id NOT IN (SELECT value FROM json_each(?3))",
+            params![series, kind.as_str(), serde_json::to_string(&ids)?],
+        )?;
+        Ok(())
+    }
+
+    /// Full-text search: every word must match, the last ones as prefixes, titles first.
+    pub fn search(&self, text: &str, limit: usize) -> Result<Vec<Item>, CacheError> {
+        let Some(query) = fts_query(text) else { return Ok(Vec::new()) };
+        let db = self.reader();
+        let mut statement = db.prepare_cached(
+            "SELECT items.json FROM items_fts JOIN items ON items.rowid = items_fts.rowid
+             WHERE items_fts MATCH ?1
+             ORDER BY bm25(items_fts, 12.0, 4.0, 2.0, 1.0) + (kind = 'Episode') * 3.0 LIMIT ?2",
+        )?;
+        entries(statement.query_map(params![query, limit as i64], |r| r.get(0))?)
+    }
+
+    // ---- Lists ----
+
+    pub fn put_list(&self, name: &str, items: &[Item]) -> Result<(), CacheError> {
+        self.put(items, None)?;
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        self.writer().execute(
+            "INSERT INTO lists (name, ids) VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET ids = excluded.ids",
+            params![name, serde_json::to_string(&ids)?],
+        )?;
+        Ok(())
+    }
+
+    /// `None` when the list was never stored, as opposed to being empty.
+    pub fn list(&self, name: &str) -> Result<Option<Vec<Item>>, CacheError> {
+        let db = self.reader();
+        let ids: Option<String> =
+            db.query_row("SELECT ids FROM lists WHERE name = ?1", [name], |r| r.get(0)).optional()?;
+        let Some(ids) = ids else { return Ok(None) };
+        let mut query = db.prepare_cached(
+            "SELECT items.json FROM json_each(?1) AS wanted JOIN items ON items.id = wanted.value ORDER BY wanted.key",
+        )?;
+        entries(query.query_map([ids], |r| r.get(0))?).map(Some)
+    }
+
+    // ---- Sync bookkeeping ----
+
+    pub fn sync_state(&self, library: &str) -> Result<SyncState, CacheError> {
+        let state = self
+            .reader()
+            .query_row("SELECT cursor, loaded, complete FROM sync WHERE library = ?1", [library], |r| {
+                Ok(SyncState { cursor: r.get(0)?, loaded: r.get::<_, i64>(1)? as usize, complete: r.get(2)? })
+            })
+            .optional()?;
+        Ok(state.unwrap_or_default())
+    }
+
+    pub fn set_sync_state(&self, library: &str, state: &SyncState) -> Result<(), CacheError> {
+        self.writer().execute(
+            "INSERT INTO sync (library, cursor, loaded, complete) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(library) DO UPDATE SET cursor = excluded.cursor, loaded = excluded.loaded,
+                 complete = excluded.complete",
+            params![library, state.cursor, state.loaded as i64, state.complete],
+        )?;
+        Ok(())
+    }
+
+    pub fn count(&self, library: &str) -> Result<usize, CacheError> {
+        let n: i64 =
+            self.reader().query_row("SELECT count(*) FROM items WHERE library = ?1", [library], |r| r.get(0))?;
+        Ok(n as usize)
+    }
+
+    /// Forgets the items of `library` that `keep` no longer lists; returns how many.
+    pub fn retain(&self, library: &str, keep: &[String]) -> Result<usize, CacheError> {
+        Ok(self.writer().execute(
+            "DELETE FROM items WHERE library = ?1 AND id NOT IN (SELECT value FROM json_each(?2))",
+            params![library, serde_json::to_string(keep)?],
+        )?)
+    }
+
+    // ---- The user's marks ----
+
+    /// Changes an item's watched state or favourite here, before the server has heard of it.
+    pub fn update_user_data(&self, id: &str, change: impl FnOnce(&mut UserData)) -> Result<Option<Item>, CacheError> {
+        let Some(mut item) = self.item(id)? else { return Ok(None) };
+        change(&mut item.user_data);
+        self.put(std::slice::from_ref(&item), None)?;
+        Ok(Some(item))
+    }
+
+    pub fn queue_mark(&self, item: &str, mark: PendingMark, value: bool) -> Result<(), CacheError> {
+        self.writer().execute(
+            "INSERT INTO marks (item, mark, value) VALUES (?1, ?2, ?3)
+             ON CONFLICT(item, mark) DO UPDATE SET value = excluded.value",
+            params![item, mark.as_str(), value],
+        )?;
+        Ok(())
+    }
+
+    pub fn queued_marks(&self) -> Result<Vec<(String, PendingMark, bool)>, CacheError> {
+        let db = self.reader();
+        let mut query = db.prepare_cached("SELECT item, mark, value FROM marks")?;
+        let marks = query
+            .query_map([], |r| {
+                let mark: String = r.get(1)?;
+                let mark = if mark == "favorite" { PendingMark::Favorite } else { PendingMark::Played };
+                Ok((r.get(0)?, mark, r.get(2)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(marks)
+    }
+
+    /// Drops a sent mark, unless the user changed it again while it was on its way.
+    pub fn unqueue_mark(&self, item: &str, mark: PendingMark, value: bool) -> Result<(), CacheError> {
+        self.writer().execute(
+            "DELETE FROM marks WHERE item = ?1 AND mark = ?2 AND value = ?3",
+            params![item, mark.as_str(), value],
+        )?;
+        Ok(())
+    }
+}
+
+const CARD: &str = "id, name, year, kind, json ->> '$.ImageTags.Primary', favorite, played,
+    json ->> '$.UserData.UnplayedItemCount', json ->> '$.UserData.PlayedPercentage'";
+
+fn card(r: &Row<'_>) -> rusqlite::Result<Card> {
+    let played = r.get(6)?;
+    let percent: Option<f64> = r.get(8)?;
+    Ok(Card {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        year: r.get(2)?,
+        kind: ItemKind::parse(r.get_ref(3)?.as_str()?),
+        poster: r.get(4)?,
+        favorite: r.get(5)?,
+        played,
+        unplayed: r.get(7)?,
+        progress: if played { 0.0 } else { (percent.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0) as f32 },
+    })
+}
+
+fn entries(rows: impl Iterator<Item = rusqlite::Result<String>>) -> Result<Vec<Item>, CacheError> {
+    rows.map(|json| Ok(serde_json::from_str(&json?)?)).collect()
+}
+
+fn sort_name(item: &Item) -> String {
+    item.sort_name.as_deref().unwrap_or(&item.name).to_lowercase()
+}
+
+/// `(season, episode)`; a season is numbered by its own index. Specials (season 0) go last.
+fn numbers(item: &Item) -> (Option<i32>, Option<i32>) {
+    let last = |n: Option<i32>| n.map(|n| if n == 0 { i32::MAX } else { n });
+    match item.kind {
+        ItemKind::Season => (last(item.index_number), None),
+        _ => (last(item.parent_index_number), item.index_number),
+    }
+}
+
+/// Lists leave out what only a detail page asks for. An update from a list must not blank it.
+fn keep_details(new: &Item, old: Option<&Item>) -> Item {
+    let mut item = new.clone();
+    if let Some(old) = old {
+        if item.people.is_empty() {
+            item.people.clone_from(&old.people);
+        }
+        if item.taglines.is_empty() {
+            item.taglines.clone_from(&old.taglines);
+        }
+        if item.media_sources.is_empty() {
+            item.media_sources.clone_from(&old.media_sources);
+        }
+    }
+    item
+}
+
+/// Turns typed text into an FTS5 query. Each word is quoted, so nothing typed is ever syntax.
+fn fts_query(text: &str) -> Option<String> {
+    let words: Vec<String> =
+        text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(|w| format!("\"{w}\"*")).collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, name: &str) -> Item {
+        Item { id: id.into(), name: name.into(), kind: ItemKind::Movie, ..Default::default() }
+    }
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("library.db")).unwrap();
+        (dir, store)
+    }
+
+    fn names(items: &[Item]) -> Vec<&str> {
+        items.iter().map(|i| i.name.as_str()).collect()
+    }
+
+    #[test]
+    fn search_matches_prefixes_accents_and_ranks_titles_first() {
+        let (_dir, s) = store();
+        let mut overview = item("1", "Other");
+        overview.overview = Some("A film about Amélie".into());
+        s.put(&[overview, item("2", "Amélie"), item("3", "Alien")], Some("lib")).unwrap();
+        assert_eq!(names(&s.search("ameli", 10).unwrap()), ["Amélie", "Other"]);
+        assert!(s.search("alien amelie", 10).unwrap().is_empty());
+        for odd in ["\"", "a* OR", "NEAR(", "(", "", "-", "name:x"] {
+            s.search(odd, 10).unwrap();
+        }
+    }
+
+    #[test]
+    fn renaming_and_deleting_keep_the_search_index_in_step() {
+        let (_dir, s) = store();
+        s.put(&[item("1", "Before")], Some("lib")).unwrap();
+        s.put(&[item("1", "After")], Some("lib")).unwrap();
+        assert!(s.search("before", 10).unwrap().is_empty());
+        assert_eq!(names(&s.search("after", 10).unwrap()), ["After"]);
+        assert_eq!(s.retain("lib", &[]).unwrap(), 1);
+        assert!(s.search("after", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_list_update_keeps_details_and_the_library() {
+        let (_dir, s) = store();
+        let mut full = item("1", "Film");
+        full.taglines = vec!["In space".into()];
+        s.put(&[full], Some("lib")).unwrap();
+        s.put(&[item("1", "Film")], None).unwrap();
+        assert_eq!(s.item("1").unwrap().unwrap().taglines, ["In space"]);
+        assert_eq!(s.cards("lib", Sort::Name, Filter::All).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cards_sort_and_filter() {
+        let (_dir, s) = store();
+        let mut a = item("a", "Alpha");
+        a.production_year = Some(1990);
+        a.user_data.played = true;
+        let mut b = item("b", "Beta");
+        b.production_year = Some(2020);
+        b.user_data.is_favorite = true;
+        s.put(&[b, a, item("c", "Gamma")], Some("lib")).unwrap();
+        let ids =
+            |sort, filter| -> String { s.cards("lib", sort, filter).unwrap().iter().map(|c| c.id.clone()).collect() };
+        assert_eq!(ids(Sort::Name, Filter::All), "abc");
+        assert_eq!(ids(Sort::Year, Filter::All), "bac");
+        assert_eq!(ids(Sort::Name, Filter::Unwatched), "bc");
+        assert_eq!(ids(Sort::Name, Filter::Favorites), "b");
+    }
+
+    #[test]
+    fn lists_keep_the_servers_order_and_tell_empty_from_unknown() {
+        let (_dir, s) = store();
+        assert!(s.list("resume").unwrap().is_none());
+        s.put_list("resume", &[item("2", "B"), item("1", "A")]).unwrap();
+        assert_eq!(names(&s.list("resume").unwrap().unwrap()), ["B", "A"]);
+        s.put_list("resume", &[]).unwrap();
+        assert_eq!(s.list("resume").unwrap(), Some(vec![]));
+    }
+
+    #[test]
+    fn specials_come_after_numbered_seasons() {
+        let (_dir, s) = store();
+        let episode = |id: &str, season, number| Item {
+            kind: ItemKind::Episode,
+            series_id: Some("show".into()),
+            parent_index_number: Some(season),
+            index_number: Some(number),
+            ..item(id, id)
+        };
+        s.put(&[episode("s0e1", 0, 1), episode("s2e1", 2, 1), episode("s1e2", 1, 2), episode("s1e1", 1, 1)], None)
+            .unwrap();
+        assert_eq!(names(&s.children("show", ItemKind::Episode).unwrap()), ["s1e1", "s1e2", "s2e1", "s0e1"]);
+    }
+
+    #[test]
+    fn a_mark_changed_while_being_sent_stays_queued() {
+        let (_dir, s) = store();
+        s.queue_mark("1", PendingMark::Played, true).unwrap();
+        s.queue_mark("1", PendingMark::Played, false).unwrap();
+        s.unqueue_mark("1", PendingMark::Played, true).unwrap();
+        assert_eq!(s.queued_marks().unwrap(), [("1".into(), PendingMark::Played, false)]);
+    }
+
+    #[test]
+    fn the_store_survives_reopening_and_rebuilds_an_old_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        Store::open(&path).unwrap().put(&[item("1", "Kept")], Some("lib")).unwrap();
+        assert_eq!(Store::open(&path).unwrap().count("lib").unwrap(), 1);
+        Connection::open(&path).unwrap().pragma_update(None, "user_version", 0).unwrap();
+        assert_eq!(Store::open(&path).unwrap().count("lib").unwrap(), 0);
+    }
+}

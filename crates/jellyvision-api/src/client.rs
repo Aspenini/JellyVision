@@ -1,0 +1,449 @@
+use crate::{
+    ApiError, AuthResult, ImageRef, Item, ItemPage, MediaSegment, MediaSource, PlaybackInfo, PlaybackReport,
+    PublicInfo, QuickConnect, SegmentPage, UserData,
+};
+use bytes::Bytes;
+use reqwest::{Method, RequestBuilder, Url};
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// What a grid or list needs.
+const LIST_FIELDS: &str = "SortName,Overview,Genres,DateCreated,ParentId,ChildCount";
+/// What a detail page needs on top.
+const DETAIL_FIELDS: &str = "SortName,Overview,Genres,DateCreated,ParentId,ChildCount,People,Taglines,MediaSources";
+
+/// How this installation introduces itself to the server.
+#[derive(Clone, Debug)]
+pub struct Device {
+    pub name: String,
+    pub id: String,
+    pub version: String,
+}
+
+/// A connection to one server, signed in or not. Cheap to clone.
+#[derive(Clone)]
+pub struct Client(Arc<Inner>);
+
+struct Inner {
+    http: reqwest::Client,
+    base: Url,
+    device: Device,
+    /// `(user id, token)` once signed in.
+    session: Option<(String, String)>,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client").field("signed_in", &self.0.session.is_some()).finish_non_exhaustive()
+    }
+}
+
+/// Accepts what people type: `media.local`, `192.168.1.4:8096`, `https://host/jellyfin/`.
+pub fn normalize_server_url(input: &str) -> Result<Url, ApiError> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err(ApiError::BadUrl);
+    }
+    let full = if input.contains("://") { input.to_owned() } else { format!("http://{input}") };
+    let mut url = Url::parse(&full).map_err(|_| ApiError::BadUrl)?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(ApiError::BadUrl);
+    }
+    // A pasted web client address carries a page (`/web/index.html#/home`): keep the server part.
+    url.set_query(None);
+    url.set_fragment(None);
+    let segments: Vec<&str> = url.path().split('/').filter(|s| !s.is_empty()).take_while(|s| *s != "web").collect();
+    // `Url::join` drops the last segment unless the base ends in a slash.
+    let path = segments.iter().fold(String::from("/"), |path, s| path + s + "/");
+    url.set_path(&path);
+    Ok(url)
+}
+
+/// A page of the library. `None` leaves the server's default.
+#[derive(Clone, Debug, Default)]
+pub struct ItemQuery<'a> {
+    pub parent: Option<&'a str>,
+    pub kinds: &'a str,
+    pub start: usize,
+    pub limit: usize,
+    /// Only items whose metadata was saved since this ISO 8601 time.
+    pub changed_since: Option<&'a str>,
+    /// Only items whose watched state or metadata was saved for this user since this time.
+    pub user_changed_since: Option<&'a str>,
+    /// Ids alone, for finding out what was deleted.
+    pub ids_only: bool,
+}
+
+impl Client {
+    pub fn new(server: Url, device: Device) -> Result<Self, ApiError> {
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("JellyVision/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(6))
+            // Per read, not per request: a slow but moving download is fine, a stalled one isn't.
+            .read_timeout(Duration::from_secs(20))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .build()?;
+        Ok(Self(Arc::new(Inner { http, base: server, device, session: None })))
+    }
+
+    /// The same connection pool, signed in as `user`.
+    pub fn signed_in(&self, user: impl Into<String>, token: impl Into<String>) -> Self {
+        Self(Arc::new(Inner {
+            http: self.0.http.clone(),
+            base: self.0.base.clone(),
+            device: self.0.device.clone(),
+            session: Some((user.into(), token.into())),
+        }))
+    }
+
+    pub fn server_url(&self) -> &Url {
+        &self.0.base
+    }
+
+    fn user(&self) -> Result<&str, ApiError> {
+        self.0.session.as_ref().map(|(u, _)| u.as_str()).ok_or(ApiError::Unauthorized)
+    }
+
+    /// The `Authorization` header's value: the only place a token is ever put.
+    fn authorization(&self) -> String {
+        // The header is a list of quoted strings, so a quote in a computer's name would end it.
+        let clean = |s: &str| {
+            s.chars().filter(|c| c.is_ascii_graphic() && *c != '"' && *c != ',' || *c == ' ').collect::<String>()
+        };
+        let d = &self.0.device;
+        let mut out = format!(
+            r#"MediaBrowser Client="JellyVision", Device="{}", DeviceId="{}", Version="{}""#,
+            clean(&d.name),
+            clean(&d.id),
+            clean(&d.version),
+        );
+        if let Some((_, token)) = &self.0.session {
+            out.push_str(&format!(r#", Token="{}""#, clean(token)));
+        }
+        out
+    }
+
+    fn url(&self, path: &str) -> Result<Url, ApiError> {
+        self.0.base.join(path.trim_start_matches('/')).map_err(|_| ApiError::BadUrl)
+    }
+
+    fn request(&self, method: Method, path: &str) -> Result<RequestBuilder, ApiError> {
+        Ok(self.0.http.request(method, self.url(path)?).header("Authorization", self.authorization()))
+    }
+
+    async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T, ApiError> {
+        Ok(self.request(Method::GET, path)?.query(query).send().await?.error_for_status()?.json().await?)
+    }
+
+    async fn send(&self, method: Method, path: &str) -> Result<(), ApiError> {
+        self.request(method, path)?.send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    // ---- Connecting and signing in ----
+
+    pub async fn public_info(&self) -> Result<PublicInfo, ApiError> {
+        self.get("System/Info/Public", &[]).await
+    }
+
+    pub async fn sign_in(&self, name: &str, password: &str) -> Result<AuthResult, ApiError> {
+        let body = json!({ "Username": name, "Pw": password });
+        let request = self.request(Method::POST, "Users/AuthenticateByName")?.json(&body);
+        Ok(request.send().await?.error_for_status()?.json().await?)
+    }
+
+    pub async fn quick_connect_enabled(&self) -> Result<bool, ApiError> {
+        self.get("QuickConnect/Enabled", &[]).await
+    }
+
+    pub async fn quick_connect_start(&self) -> Result<QuickConnect, ApiError> {
+        let request = self.request(Method::POST, "QuickConnect/Initiate")?;
+        Ok(request.send().await?.error_for_status()?.json().await?)
+    }
+
+    pub async fn quick_connect_poll(&self, secret: &str) -> Result<QuickConnect, ApiError> {
+        self.get("QuickConnect/Connect", &[("secret", secret)]).await
+    }
+
+    pub async fn quick_connect_finish(&self, secret: &str) -> Result<AuthResult, ApiError> {
+        let body = json!({ "Secret": secret });
+        let request = self.request(Method::POST, "Users/AuthenticateWithQuickConnect")?.json(&body);
+        Ok(request.send().await?.error_for_status()?.json().await?)
+    }
+
+    pub async fn sign_out(&self) -> Result<(), ApiError> {
+        self.send(Method::POST, "Sessions/Logout").await
+    }
+
+    // ---- Browsing ----
+
+    pub async fn views(&self) -> Result<Vec<Item>, ApiError> {
+        Ok(self.get::<ItemPage>("UserViews", &[("userId", self.user()?)]).await?.items)
+    }
+
+    pub async fn items(&self, q: &ItemQuery<'_>) -> Result<ItemPage, ApiError> {
+        let (start, limit) = (q.start.to_string(), q.limit.to_string());
+        let mut query = vec![
+            ("userId", self.user()?),
+            ("recursive", "true"),
+            ("includeItemTypes", q.kinds),
+            ("startIndex", &start),
+            ("limit", &limit),
+            // A stable order, so pages don't shift under a sync that's still running.
+            ("sortBy", "DateCreated,SortName"),
+            ("sortOrder", "Ascending"),
+        ];
+        if q.ids_only {
+            query.extend([("enableImages", "false"), ("enableUserData", "false")]);
+        } else {
+            query.extend([("fields", LIST_FIELDS), ("enableImageTypes", "Primary,Backdrop,Thumb,Logo")]);
+        }
+        query.extend(q.parent.map(|p| ("parentId", p)));
+        query.extend(q.changed_since.map(|t| ("minDateLastSaved", t)));
+        query.extend(q.user_changed_since.map(|t| ("minDateLastSavedForUser", t)));
+        self.get("Items", &query).await
+    }
+
+    pub async fn item(&self, id: &str) -> Result<Item, ApiError> {
+        self.get(&format!("Items/{id}"), &[("userId", self.user()?), ("fields", DETAIL_FIELDS)]).await
+    }
+
+    pub async fn resume(&self, limit: usize) -> Result<Vec<Item>, ApiError> {
+        let limit = limit.to_string();
+        let query = [("userId", self.user()?), ("limit", &*limit), ("mediaTypes", "Video"), ("fields", LIST_FIELDS)];
+        Ok(self.get::<ItemPage>("UserItems/Resume", &query).await?.items)
+    }
+
+    pub async fn next_up(&self, limit: usize) -> Result<Vec<Item>, ApiError> {
+        let limit = limit.to_string();
+        let query = [
+            ("userId", self.user()?),
+            ("limit", &*limit),
+            ("fields", LIST_FIELDS),
+            // Half-watched episodes are already in Continue Watching.
+            ("enableResumable", "false"),
+        ];
+        Ok(self.get::<ItemPage>("Shows/NextUp", &query).await?.items)
+    }
+
+    pub async fn latest(&self, library: &str, limit: usize) -> Result<Vec<Item>, ApiError> {
+        let limit = limit.to_string();
+        let query = [("userId", self.user()?), ("parentId", library), ("limit", &*limit), ("fields", LIST_FIELDS)];
+        self.get("Items/Latest", &query).await
+    }
+
+    pub async fn similar(&self, id: &str, limit: usize) -> Result<Vec<Item>, ApiError> {
+        let limit = limit.to_string();
+        let query = [("userId", self.user()?), ("limit", &*limit), ("fields", LIST_FIELDS)];
+        Ok(self.get::<ItemPage>(&format!("Items/{id}/Similar"), &query).await?.items)
+    }
+
+    pub async fn seasons(&self, series: &str) -> Result<Vec<Item>, ApiError> {
+        let query = [("userId", self.user()?), ("fields", LIST_FIELDS)];
+        Ok(self.get::<ItemPage>(&format!("Shows/{series}/Seasons"), &query).await?.items)
+    }
+
+    pub async fn episodes(&self, series: &str) -> Result<Vec<Item>, ApiError> {
+        let query = [("userId", self.user()?), ("fields", LIST_FIELDS)];
+        Ok(self.get::<ItemPage>(&format!("Shows/{series}/Episodes"), &query).await?.items)
+    }
+
+    pub async fn image(&self, image: &ImageRef) -> Result<Bytes, ApiError> {
+        let width = image.width.to_string();
+        // Logos need their transparency; everything else is smallest as WebP.
+        let format = if image.kind == crate::ImageKind::Logo { "Png" } else { "Webp" };
+        let query = [("tag", &*image.tag), ("maxWidth", &*width), ("quality", "90"), ("format", format)];
+        let path = format!("Items/{}/Images/{}", image.item, image.kind.as_str());
+        let answer = self.request(Method::GET, &path)?.query(&query).send().await?.error_for_status()?;
+        Ok(answer.bytes().await?)
+    }
+
+    // ---- The user's marks ----
+
+    pub async fn set_favorite(&self, id: &str, on: bool) -> Result<UserData, ApiError> {
+        self.mark(&format!("UserFavoriteItems/{id}"), on).await
+    }
+
+    pub async fn set_played(&self, id: &str, on: bool) -> Result<UserData, ApiError> {
+        self.mark(&format!("UserPlayedItems/{id}"), on).await
+    }
+
+    async fn mark(&self, path: &str, on: bool) -> Result<UserData, ApiError> {
+        let method = if on { Method::POST } else { Method::DELETE };
+        let request = self.request(method, path)?.query(&[("userId", self.user()?)]);
+        Ok(request.send().await?.error_for_status()?.json().await?)
+    }
+
+    // ---- Playback ----
+
+    /// Asks the server how `id` can be played. libmpv decodes practically everything, so the
+    /// profile offers direct play for all containers and keeps HLS only as the way out.
+    pub async fn playback_info(
+        &self,
+        id: &str,
+        max_bitrate: Option<u64>,
+        allow_direct: bool,
+    ) -> Result<PlaybackInfo, ApiError> {
+        let direct = if allow_direct { json!([{ "Type": "Video" }, { "Type": "Audio" }]) } else { json!([]) };
+        let subtitles: Vec<_> = ["ass", "ssa", "srt", "subrip", "vtt", "pgssub", "dvdsub", "dvbsub"]
+            .iter()
+            .flat_map(|f| ["Embed", "External"].map(|method| json!({ "Format": f, "Method": method })))
+            .collect();
+        let body = json!({
+            "UserId": self.user()?,
+            "MaxStreamingBitrate": max_bitrate.unwrap_or(400_000_000),
+            "EnableDirectPlay": allow_direct,
+            "EnableDirectStream": allow_direct,
+            "EnableTranscoding": true,
+            "AutoOpenLiveStream": true,
+            "DeviceProfile": {
+                "Name": "JellyVision",
+                "MaxStreamingBitrate": max_bitrate.unwrap_or(400_000_000),
+                "DirectPlayProfiles": direct,
+                "TranscodingProfiles": [{
+                    "Type": "Video", "Protocol": "hls", "Container": "ts", "Context": "Streaming",
+                    "VideoCodec": "h264,hevc", "AudioCodec": "aac,ac3,eac3", "MaxAudioChannels": "8"
+                }],
+                "SubtitleProfiles": subtitles,
+            },
+        });
+        let request = self.request(Method::POST, &format!("Items/{id}/PlaybackInfo"))?.json(&body);
+        Ok(request.send().await?.error_for_status()?.json().await?)
+    }
+
+    /// The original file, byte for byte. Authorised by header.
+    pub fn direct_url(&self, id: &str, source: &MediaSource, session: Option<&str>) -> Result<Url, ApiError> {
+        let mut url = self.url(&format!("Videos/{id}/stream"))?;
+        let mut q = url.query_pairs_mut();
+        q.append_pair("static", "true").append_pair("mediaSourceId", &source.id);
+        if let Some(session) = session {
+            q.append_pair("playSessionId", session);
+        }
+        drop(q);
+        Ok(url)
+    }
+
+    /// Resolves an address the server gave relative to itself (a transcode, a subtitle file).
+    pub fn resolve(&self, relative: &str) -> Result<Url, ApiError> {
+        let url = self.url(relative)?;
+        // The token is sent along, so an address must never lead elsewhere.
+        if url.origin() == self.0.base.origin() { Ok(url) } else { Err(ApiError::BadUrl) }
+    }
+
+    /// Opens a media file for streaming. `path` is absolute on the server, query included.
+    pub async fn media(&self, path: &str, range: Option<&str>) -> Result<Download, ApiError> {
+        let mut url = self.0.base.clone();
+        let (path, query) = path.split_once('?').map_or((path, None), |(p, q)| (p, Some(q)));
+        // Setting the parts, unlike joining, can't be talked into another host.
+        url.set_path(path);
+        url.set_query(query);
+        let mut request = self
+            .0
+            .http
+            .get(url)
+            .header("Authorization", self.authorization())
+            // Positions in the file have to mean the file, not a compressed copy.
+            .header("Accept-Encoding", "identity");
+        if let Some(range) = range {
+            request = request.header("Range", range);
+        }
+        let response = request.send().await?;
+        let headers = ["content-type", "content-length", "content-range", "accept-ranges"]
+            .into_iter()
+            .filter_map(|name| Some((name, response.headers().get(name)?.to_str().ok()?.to_owned())))
+            .collect();
+        Ok(Download { status: response.status().as_u16(), headers, response })
+    }
+
+    pub async fn segments(&self, id: &str) -> Result<Vec<MediaSegment>, ApiError> {
+        Ok(self.get::<SegmentPage>(&format!("MediaSegments/{id}"), &[]).await?.items)
+    }
+
+    pub async fn report_start(&self, report: &PlaybackReport) -> Result<(), ApiError> {
+        self.report("Sessions/Playing", report).await
+    }
+
+    pub async fn report_progress(&self, report: &PlaybackReport) -> Result<(), ApiError> {
+        self.report("Sessions/Playing/Progress", report).await
+    }
+
+    pub async fn report_stop(&self, report: &PlaybackReport) -> Result<(), ApiError> {
+        self.report("Sessions/Playing/Stopped", report).await
+    }
+
+    async fn report(&self, path: &str, report: &PlaybackReport) -> Result<(), ApiError> {
+        self.request(Method::POST, path)?.json(report).send().await?.error_for_status()?;
+        Ok(())
+    }
+}
+
+/// A media file on its way.
+pub struct Download {
+    pub status: u16,
+    /// The ones that matter to a player.
+    pub headers: Vec<(&'static str, String)>,
+    response: reqwest::Response,
+}
+
+impl Download {
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>, ApiError> {
+        Ok(self.response.chunk().await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client(url: &str) -> Client {
+        let device = Device { name: "Bob's \"PC\", ü".into(), id: "d1".into(), version: "0.1".into() };
+        Client::new(normalize_server_url(url).unwrap(), device).unwrap()
+    }
+
+    #[test]
+    fn server_addresses_are_accepted_as_people_type_them() {
+        let ok = |s: &str| normalize_server_url(s).unwrap().to_string();
+        assert_eq!(ok("media.local:8096"), "http://media.local:8096/");
+        assert_eq!(ok(" https://example.com/jellyfin/ "), "https://example.com/jellyfin/");
+        assert_eq!(ok("https://example.com/jellyfin/web/index.html#/home"), "https://example.com/jellyfin/");
+        assert_eq!(ok("https://example.com/website"), "https://example.com/website/");
+        for bad in ["", "   ", "ftp://example.com", "http://"] {
+            assert!(normalize_server_url(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_base_path_survives_joining() {
+        let c = client("https://example.com/jellyfin");
+        assert_eq!(c.url("/Items/1").unwrap().as_str(), "https://example.com/jellyfin/Items/1");
+    }
+
+    #[test]
+    fn the_authorization_header_cannot_be_broken_by_a_device_name() {
+        let header = client("http://h").signed_in("u", "tok").authorization();
+        assert_eq!(
+            header,
+            r#"MediaBrowser Client="JellyVision", Device="Bob's PC ", DeviceId="d1", Version="0.1", Token="tok""#
+        );
+    }
+
+    #[test]
+    fn the_token_never_enters_a_url_or_leaves_for_another_host() {
+        let c = client("http://h:8096").signed_in("u", "secret-token");
+        let source = MediaSource { id: "s".into(), ..Default::default() };
+        assert!(!c.direct_url("i", &source, Some("p")).unwrap().as_str().contains("secret-token"));
+        assert!(c.resolve("/videos/1/master.m3u8?x=1").is_ok());
+        assert!(c.resolve("http://elsewhere.example/sub.srt").is_err());
+    }
+
+    #[test]
+    fn sparse_and_null_fields_still_make_an_item() {
+        let item: Item = serde_json::from_str(
+            r#"{"Id":"1","Name":"A","Type":"SomethingNew","Genres":null,"UserData":null,"ImageTags":null}"#,
+        )
+        .unwrap();
+        assert_eq!((item.kind, item.genres.len(), item.progress()), (crate::ItemKind::Other, 0, 0.0));
+    }
+}

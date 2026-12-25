@@ -1,0 +1,111 @@
+use jellyvision_core::{Item, ItemKind};
+
+/// `1 h 52 min`, or `42 min` under an hour.
+pub fn runtime(seconds: f64) -> String {
+    let minutes = (seconds / 60.0).round().max(1.0) as u64;
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+/// `1:02:33`, or `2:33` under an hour.
+pub fn clock(seconds: f64) -> String {
+    let s = seconds.max(0.0) as u64;
+    match s / 3600 {
+        0 => format!("{}:{:02}", s / 60, s % 60),
+        h => format!("{h}:{:02}:{:02}", s / 60 % 60, s % 60),
+    }
+}
+
+/// `S2 E5`, for episodes that know where they belong.
+pub fn episode_number(item: &Item) -> Option<String> {
+    Some(match (item.parent_index_number, item.index_number?) {
+        (Some(0), e) => format!("Special {e}"),
+        (Some(s), e) => format!("S{s} E{e}"),
+        (None, e) => format!("Episode {e}"),
+    })
+}
+
+/// The big title: a series for its episodes, the name for everything else.
+pub fn title(item: &Item) -> &str {
+    match (item.kind, &item.series_name) {
+        (ItemKind::Episode, Some(series)) => series,
+        _ => &item.name,
+    }
+}
+
+pub fn left(item: &Item) -> Option<String> {
+    let progress = f64::from(item.progress());
+    let total = item.runtime_seconds()?;
+    (progress > 0.0).then(|| format!("{} left", runtime(total * (1.0 - progress))))
+}
+
+/// Year, length, age rating and score, as far as they are known.
+pub fn facts(item: &Item) -> Vec<String> {
+    let mut out = Vec::new();
+    if item.kind == ItemKind::Episode {
+        out.extend(episode_number(item).map(|n| format!("{n}  {}", item.name)));
+    } else {
+        out.extend(item.production_year.map(|y| y.to_string()));
+    }
+    out.extend(item.runtime_seconds().map(runtime));
+    out.extend(item.official_rating.clone());
+    out.extend(item.community_rating.map(|r| format!("★ {r:.1}")));
+    out
+}
+
+/// `4K HDR10 · HEVC · 5.1` from the first source's streams.
+pub fn technical(item: &Item) -> Vec<String> {
+    let Some(source) = item.media_sources.first() else { return Vec::new() };
+    let first = |kind: &str| source.media_streams.iter().find(|s| s.kind == kind);
+    let mut out = Vec::new();
+    if let Some(v) = first("Video") {
+        out.extend(v.width.map(|w| match w {
+            3000.. => "4K".into(),
+            1800.. => "1080p".into(),
+            1200.. => "720p".into(),
+            _ => "SD".to_owned(),
+        }));
+        out.extend(v.video_range_type.as_deref().filter(|r| *r != "SDR" && *r != "Unknown").map(|r| match r {
+            r if r.starts_with("DOVI") => "Dolby Vision".into(),
+            r => r.to_owned(),
+        }));
+        out.extend(v.codec.as_deref().map(str::to_uppercase));
+    }
+    if let Some(a) = first("Audio") {
+        out.extend(a.channels.map(|c| match c {
+            1 => "Mono".into(),
+            2 => "Stereo".into(),
+            6 => "5.1".into(),
+            8 => "7.1".into(),
+            c => format!("{c} channels"),
+        }));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_read_naturally() {
+        assert_eq!([runtime(6720.0), runtime(3600.0), runtime(20.0)], ["1 h 52 min", "1 h", "1 min"]);
+        assert_eq!([clock(3753.0), clock(153.9), clock(-1.0)], ["1:02:33", "2:33", "0:00"]);
+    }
+
+    #[test]
+    fn episodes_go_under_their_series_name() {
+        let e = Item {
+            name: "Pilot".into(),
+            kind: ItemKind::Episode,
+            series_name: Some("Harbour".into()),
+            index_number: Some(1),
+            parent_index_number: Some(2),
+            ..Default::default()
+        };
+        assert_eq!((title(&e), &*facts(&e)[0]), ("Harbour", "S2 E1  Pilot"));
+    }
+}

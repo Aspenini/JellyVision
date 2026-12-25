@@ -1,0 +1,152 @@
+use super::scroller;
+use crate::parts::{Room, button, choices};
+use crate::state::{Page, Ui};
+use crate::theme::{THEMES, font};
+use jellyvision_core::{Command, Quality};
+use rune::{Align, El, TextEdit, TextStyle, Tx, col, el, row, text, text_input};
+
+const SIZES: [(f32, &str); 5] =
+    [(0.85, "Small"), (1.0, "Normal"), (1.25, "Large"), (1.5, "Larger"), (2.0, "Across the room")];
+const QUALITIES: [(Quality, &str); 4] = [
+    (Quality::Original, "Original"),
+    (Quality::High, "Up to 20 Mbit/s"),
+    (Quality::Medium, "Up to 8 Mbit/s"),
+    (Quality::Low, "Up to 3 Mbit/s"),
+];
+/// Code to store, name to show. Files use either form of a code, so both are asked for.
+const LANGUAGES: [(&str, &str); 9] = [
+    ("", "The file's choice"),
+    ("en,eng", "English"),
+    ("de,deu,ger", "German"),
+    ("fr,fra,fre", "French"),
+    ("es,spa", "Spanish"),
+    ("it,ita", "Italian"),
+    ("ja,jpn", "Japanese"),
+    ("ko,kor", "Korean"),
+    ("sv,swe", "Swedish"),
+];
+const ON_OFF: [(bool, &str); 2] = [(true, "On"), (false, "Off")];
+const CACHES: [(u64, &str); 4] = [(256, "256 MB"), (1024, "1 GB"), (4096, "4 GB"), (16_384, "16 GB")];
+
+pub(super) fn view(s: &Ui, room: Room) -> El {
+    let (t, c) = (&s.theme, &s.config);
+    let line = |title: &str, detail: &str, control: El| {
+        let words = col()
+            .gap(3.0)
+            .w(if room.w < 980.0 { room.content() } else { 330.0 })
+            .child(text(title.to_owned()).font(font::CARD).color(t.text).wrap())
+            .children((!detail.is_empty()).then(|| text(detail.to_owned()).font(font::META).color(t.faint).wrap()));
+        let line = if room.w < 980.0 { col().gap(12.0) } else { row().gap(32.0).items_center() };
+        line.py(15.0).child(words).child(control)
+    };
+    let heading = |title: &str| text(title.to_owned()).font(font::HEADING).color(t.text).mt(26.0).mb(4.0);
+    let on_off = |key: &str, name: &str, on: bool, set: fn(&mut jellyvision_core::Config, bool)| {
+        choices(s, key, name, &ON_OFF, on, move |s, on, _| s.configure(|c| set(c, on)))
+    };
+
+    let mut body =
+        col().pl(room.left()).pr(room.gutter).pt(34.0).child(text("Settings").font(font::PAGE).color(t.text));
+
+    body = body
+        .child(heading("Look"))
+        .child(line(
+            "Theme",
+            "",
+            choices(s, "theme", "Theme", &THEMES, c.theme, |s, v, _| s.configure(|c| c.theme = v)),
+        ))
+        .child(line(
+            "Size",
+            "Makes everything bigger, for a television or a far-away screen.",
+            choices(s, "size", "Size", &SIZES, c.scale, |s, v, _| s.configure(|c| c.scale = v)),
+        ))
+        .child(line(
+            "Reduce motion",
+            "Pages and pictures change without moving. Your system's own setting always counts too.",
+            on_off("motion", "Reduce motion", c.reduced_motion, |c, on| c.reduced_motion = on),
+        ))
+        .child(heading("Playback"))
+        .child(line(
+            "Quality",
+            "Original plays files as they are. A limit has the server convert anything above it.",
+            choices(s, "quality", "Quality", &QUALITIES, c.quality, |s, v, _| s.configure(|c| c.quality = v)),
+        ))
+        .child(line(
+            "Audio language",
+            "",
+            languages(s, "audio", "Audio language", &c.audio_language, |c, v| c.audio_language = v),
+        ))
+        .child(line(
+            "Subtitles",
+            "Whether they show without being picked.",
+            on_off("subtitles", "Subtitles", c.show_subtitles, |c, on| c.show_subtitles = on),
+        ))
+        .child(line(
+            "Subtitle language",
+            "",
+            languages(s, "subtitle", "Subtitle language", &c.subtitle_language, |c, v| c.subtitle_language = v),
+        ))
+        .child(line(
+            "Play the next episode",
+            "Goes straight on when an episode ends.",
+            on_off("autoplay", "Play the next episode", c.autoplay_next, |c, on| c.autoplay_next = on),
+        ))
+        .child(line(
+            "Skip intros",
+            "Where the server has marked them. Off shows a button instead.",
+            on_off("intros", "Skip intros", c.skip_intros, |c, on| c.skip_intros = on),
+        ))
+        .child(heading("Storage"))
+        .child(line(
+            "Pictures kept on this computer",
+            "The oldest go first. A change counts from the next start.",
+            choices(s, "cache", "Pictures kept", &CACHES, c.artwork_limit_mb, |s, v, _| {
+                s.configure(|c| c.artwork_limit_mb = v)
+            }),
+        ));
+    if let Some(a) = &s.account {
+        body = body.child(heading("Account")).child(line(
+            &format!("{} on {}", a.user_name, a.server_name),
+            &a.server,
+            button(s, "sign-out", None, "Sign out", false).on_press(|s: &mut Ui| s.engine.send(Command::SignOut)),
+        ));
+    }
+    let version = concat!("JellyVision ", env!("CARGO_PKG_VERSION"));
+    body = body.child(text(version).font(font::META).color(t.faint).mt(30.0));
+    scroller(s, room, Page::Settings.key()).child(body).child(el().h(room.foot()))
+}
+
+fn languages(s: &Ui, key: &str, name: &str, chosen: &str, set: fn(&mut jellyvision_core::Config, String)) -> El {
+    let names: Vec<(usize, &str)> = LANGUAGES.iter().enumerate().map(|(n, l)| (n, l.1)).collect();
+    let chosen = LANGUAGES.iter().position(|l| l.0 == chosen).unwrap_or(usize::MAX);
+    choices(s, key, name, &names, chosen, move |s, n, _| s.configure(|c| set(c, LANGUAGES[n].0.to_owned())))
+}
+
+/// A labelled text field.
+pub(super) fn field(
+    s: &Ui,
+    key: &str,
+    label: &str,
+    hint: &str,
+    value: &TextEdit,
+    edit: fn(&mut Ui) -> &mut TextEdit,
+    submit: fn(&mut Ui, &mut Tx),
+) -> El {
+    let t = &s.theme;
+    col().gap(7.0).child(text(label.to_owned()).font(font::META).color(t.soft)).child(
+        text_input(value, TextStyle::new(16.0, 460.0))
+            .key(key.to_owned())
+            .label(label.to_owned())
+            .single_line()
+            .w_full()
+            .h(50.0)
+            .px(15.0)
+            .align_y(Align::Center)
+            .radius(12.0)
+            .fill(t.text.alpha(0.07))
+            .border(1.0, t.line)
+            .color(t.text)
+            .placeholder(hint.to_owned(), t.faint)
+            .on_edit(edit)
+            .on_submit(submit),
+    )
+}

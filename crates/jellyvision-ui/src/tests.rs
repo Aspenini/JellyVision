@@ -1,0 +1,389 @@
+//! The whole interface, driven like a user would, against the made-up server and a player that
+//! only remembers what it was told.
+
+use crate::state::{Page, Stage, Ui};
+use crate::video::Video;
+use jellyvision_core::{Account, Config, Dirs, Engine, SecretStore};
+use jellyvision_player::{Media, Phase, Player, Status, Track, TrackKind};
+use jellyvision_testserver::{Server, TOKEN};
+use rune::{Env, Key, KeyEvent, Runtime};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+struct Known;
+
+impl SecretStore for Known {
+    fn read(&self, _: &str) -> Option<String> {
+        Some(TOKEN.into())
+    }
+    fn write(&self, _: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn delete(&self, _: &str) {}
+}
+
+#[derive(Clone, Default)]
+struct Fake(Arc<Mutex<(Vec<String>, Status)>>);
+
+impl Fake {
+    fn did(&self, what: String) {
+        self.0.lock().unwrap().0.push(what);
+    }
+    fn set(&self, change: impl FnOnce(&mut Status)) {
+        change(&mut self.0.lock().unwrap().1);
+    }
+    fn last(&self) -> String {
+        self.0.lock().unwrap().0.last().cloned().unwrap_or_default()
+    }
+}
+
+impl Player for Fake {
+    fn load(&mut self, media: &Media) {
+        self.did(format!("load at {:.0}", media.start));
+        let track = |id, kind, label: &str, selected| Track { id, kind, label: label.into(), selected };
+        let tracks = vec![
+            track(1, TrackKind::Audio, "English", true),
+            track(2, TrackKind::Audio, "German", false),
+            track(1, TrackKind::Subtitle, "English", false),
+        ];
+        self.set(|s| {
+            *s = Status {
+                phase: Phase::Playing,
+                time: media.start,
+                duration: 2700.0,
+                speed: 1.0,
+                tracks: tracks.into(),
+                ..Status::default()
+            }
+        });
+    }
+    fn stop(&mut self) {
+        self.did("stop".into());
+        self.set(|s| *s = Status::default());
+    }
+    fn set_paused(&mut self, paused: bool) {
+        self.did(format!("paused {paused}"));
+        self.set(|s| s.paused = paused);
+    }
+    fn seek(&mut self, to: f64, exact: bool) {
+        self.did(format!("seek {to:.0} {exact}"));
+        self.set(|s| s.time = to);
+    }
+    fn set_volume(&mut self, percent: f64) {
+        self.did(format!("volume {percent:.0}"));
+    }
+    fn set_muted(&mut self, muted: bool) {
+        self.set(|s| s.muted = muted);
+    }
+    fn set_speed(&mut self, speed: f64) {
+        self.did(format!("speed {speed}"));
+    }
+    fn select(&mut self, kind: TrackKind, track: Option<i64>) {
+        self.did(format!("select {kind:?} {track:?}"));
+    }
+    fn set_output_size(&mut self, _: u32, _: u32) {}
+    fn status(&self) -> Status {
+        self.0.lock().unwrap().1.clone()
+    }
+}
+
+struct Test {
+    rt: Runtime<Ui>,
+    player: Fake,
+    server: Server,
+    _dir: tempfile::TempDir,
+}
+
+impl Test {
+    fn start(signed_in: bool) -> Self {
+        let server = Server::start(0, 300).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = Dirs { config: dir.path().join("config"), cache: dir.path().join("cache") };
+        let account = Account {
+            server: server.address().into(),
+            server_id: "testserver".into(),
+            server_name: "Test".into(),
+            user_id: "user1".into(),
+            user_name: "demo".into(),
+        };
+        let config =
+            Config { account: signed_in.then_some(account), reduced_motion: true, ..Config::load(&dirs.config) };
+        let player = Fake::default();
+        let fake = Box::new(player.clone());
+        let app = crate::app(move |waker| {
+            let wake = waker.clone();
+            let engine = Engine::start(config.clone(), dirs, Arc::new(Known), "Test".into(), move || wake()).unwrap();
+            Ui::new(engine, config, Video::with_player(waker.clone(), fake), waker)
+        });
+        let rt = app.headless_runtime((1280.0, 800.0), Env::new(true, 1.0));
+        Self { rt, player, server, _dir: dir }
+    }
+
+    /// Home, with everything on it.
+    fn home() -> Self {
+        let mut t = Self::start(true);
+        t.until("home", |t| t.rt.state.home.as_ref().is_some_and(|h| h.len() >= 4) && t.has("play"));
+        t
+    }
+
+    /// Draws until `done`, in step with the real clock the background works by.
+    fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let start = Instant::now();
+        loop {
+            self.rt.frame(1.0 / 60.0);
+            if done(self) {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "waited too long for {what}");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    /// Lets `seconds` go by on the interface's clock.
+    fn pass(&mut self, seconds: f64) {
+        for _ in 0..(seconds * 60.0) as usize {
+            self.rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn rect(&self, key: &str) -> Option<[f32; 4]> {
+        self.rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting).map(|e| e.rect)
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.rect(key).is_some()
+    }
+
+    fn says(&self, what: &str) -> bool {
+        self.rt.elements().iter().any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(what)))
+    }
+
+    fn click(&mut self, key: &str) {
+        self.pass(0.1);
+        let [x, y, w, h] = self.rect(key).unwrap_or_else(|| panic!("no {key} on screen"));
+        let (x, y) = (x + w / 2.0, y + h / 2.0);
+        self.rt.pointer_move(x, y);
+        self.rt.pointer_down(x, y);
+        self.rt.pointer_up(x, y);
+        self.pass(0.1);
+    }
+
+    fn press(&mut self, key: Key) {
+        self.rt.key(KeyEvent { key, mods: Default::default() });
+        self.pass(0.05);
+    }
+
+    fn type_text(&mut self, text: &str) {
+        for c in text.chars() {
+            self.press(Key::Text(c.to_string()));
+        }
+    }
+
+    fn focus(&self) -> String {
+        self.rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key).unwrap_or_default()
+    }
+
+    fn scrolled(&self) -> f64 {
+        self.rt.scroll_offset_f64(&self.rt.state.page().key()).map_or(0.0, |o| o.1)
+    }
+
+    fn play_next_up(&mut self) {
+        self.rt.wheel(640.0, 600.0, -400.0);
+        self.pass(1.0);
+        self.click("next:series000s1e4");
+        self.until("the episode's page", |t| {
+            t.has("play") && *t.rt.state.page() == Page::Detail("series000s1e4".into())
+        });
+        self.click("play");
+        self.until("playback", |t| t.rt.state.watching.as_ref().is_some_and(|w| w.status.phase == Phase::Playing));
+    }
+}
+
+#[test]
+fn signing_in_with_a_password_leads_home() {
+    let mut t = Test::start(false);
+    t.until("the address field", |t| t.has("sign-in-address") && t.focus() == "sign-in-address");
+    let address = t.server.address().to_owned();
+    t.type_text(&address);
+    t.press(Key::Enter);
+    t.until("the server", |t| t.has("sign-in-password") && t.focus() == "sign-in-name");
+    assert!(t.says("482913"), "the Quick Connect code shows");
+    t.type_text("demo");
+    t.press(Key::Enter);
+    assert_eq!(t.focus(), "sign-in-password", "Enter goes on to the password");
+    t.type_text("demo");
+    t.press(Key::Enter);
+    t.until("home", |t| t.rt.state.stage == Stage::Browsing && t.has("play"));
+}
+
+#[test]
+fn a_remote_alone_gets_everywhere_and_back() {
+    let mut t = Test::home();
+    // From nothing focused, arrows find their way in and down to the first row.
+    t.until("a first focus", |t| t.focus() == "play");
+    t.press(Key::Down);
+    assert!(t.focus().starts_with("resume:"), "{}", t.focus());
+    t.press(Key::Right);
+    let card = t.focus();
+    assert!(card.starts_with("resume:"), "{card}");
+    t.press(Key::Down);
+    t.press(Key::Down);
+    assert!(t.focus().starts_with("latest-"), "{}", t.focus());
+    t.pass(0.6);
+    let (card, scrolled) = (t.focus(), t.scrolled());
+    assert!(scrolled > 100.0, "the page follows the focus: {scrolled}");
+
+    t.press(Key::Enter);
+    let id = card.rsplit(':').next().unwrap().to_owned();
+    t.until("the page of the card", |t| *t.rt.state.page() == Page::Detail(id.clone()) && t.focus() == "play");
+    assert_eq!(t.scrolled(), 0.0);
+    t.press(Key::Escape);
+    t.until("home as it was left", |t| *t.rt.state.page() == Page::Home && t.focus() == card);
+    t.pass(0.3);
+    assert!((t.scrolled() - scrolled).abs() < 2.0, "{} is not {scrolled}", t.scrolled());
+
+    for _ in 0..20 {
+        t.press(Key::Left);
+    }
+    assert!(t.focus().starts_with("rail-"), "the far left is the rail: {}", t.focus());
+}
+
+#[test]
+fn a_long_library_only_builds_what_is_on_screen_and_keeps_its_place() {
+    let mut t = Test::home();
+    t.click("rail-page-library-library-movies");
+    t.until("all films", |t| t.rt.state.shelf.as_ref().is_some_and(|s| s.cards.len() == 300 && !s.syncing));
+    t.pass(0.2);
+    let built = t.rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("movie"))).count();
+    assert!((12..90).contains(&built), "{built} cards built");
+    t.rt.wheel(640.0, 500.0, -3000.0);
+    t.pass(1.5);
+    let (y, first) = (
+        t.scrolled(),
+        t.rt.elements()
+            .into_iter()
+            .find(|e| {
+                e.role == "button" && e.rect[1] > 100.0 && e.key.as_deref().is_some_and(|k| k.starts_with("movie"))
+            })
+            .unwrap()
+            .key
+            .unwrap(),
+    );
+    assert!(y > 1000.0, "{y}");
+    t.click(&first);
+    t.until("a film", |t| t.has("play"));
+    t.press(Key::Escape);
+    t.until("the library again", |t| t.has("grid"));
+    t.pass(0.3);
+    assert!((t.scrolled() - y).abs() < 2.0, "{} is not {y}", t.scrolled());
+
+    // Filtering shows other films from the top.
+    t.press(Key::Home);
+    t.rt.wheel(640.0, 500.0, 9000.0);
+    t.pass(1.5);
+    t.click("filter-Favourites");
+    t.until("favourites", |t| {
+        t.rt.state.shelf.as_ref().is_some_and(|s| s.cards.len() < 300 && s.cards.iter().all(|c| c.favorite))
+    });
+}
+
+#[test]
+fn search_finds_while_typing_and_the_heart_sticks() {
+    let mut t = Test::home();
+    t.press(Key::Text("/".into()));
+    t.until("the field", |t| t.focus() == "search-field");
+    t.type_text("silent harb");
+    t.until("the film", |t| {
+        t.rt.state.results.as_ref().is_some_and(|(q, i)| q == "silent harb" && i[0].name == "Silent Harbour")
+    });
+    t.pass(0.2);
+    let hit = format!("result:{}", t.rt.state.results.as_ref().unwrap().1[0].id);
+    t.click(&hit);
+    t.until("its page", |t| t.has("favorite"));
+    let id = hit.trim_start_matches("result:").to_owned();
+    let before = t.server.is_favorite(&id);
+    t.click("favorite");
+    t.until("the heart", |t| {
+        t.server.is_favorite(&id) != before && t.rt.state.detail.as_ref().unwrap().item.user_data.is_favorite != before
+    });
+    t.press(Key::Escape);
+    t.until("the results again", |t| t.has("search-field") && t.has(&hit));
+}
+
+#[test]
+fn watching_an_episode_from_controls_to_the_next_one() {
+    let mut t = Test::home();
+    t.play_next_up();
+    assert!(t.has("player-toggle"));
+    t.pass(4.0);
+    assert!(!t.has("player-toggle"), "the controls leave by themselves");
+
+    t.press(Key::Text(" ".into()));
+    assert_eq!(t.player.last(), "paused true");
+    assert!(t.has("player-toggle"));
+    t.pass(4.0);
+    assert!(t.has("player-toggle"), "paused, they stay");
+    t.press(Key::Text(" ".into()));
+    t.player.set(|s| s.time = 200.0);
+    t.press(Key::Right);
+    assert_eq!(t.player.last(), "seek 210 true");
+
+    // The scrub bar follows the pointer loosely and lands exactly.
+    let [x, y, w, h] = t.rect("player-scrub").unwrap();
+    t.rt.pointer_move(x + w * 0.2, y + h / 2.0);
+    t.rt.pointer_down(x + w * 0.2, y + h / 2.0);
+    t.rt.frame(0.016);
+    t.rt.pointer_move(x + w * 0.5, y + h / 2.0);
+    t.rt.frame(0.016);
+    assert_eq!(t.player.last(), "seek 1350 false");
+    t.rt.pointer_up(x + w * 0.5, y + h / 2.0);
+    t.rt.frame(0.016);
+    assert_eq!(t.player.last(), "seek 1350 true");
+
+    t.click("player-subtitles");
+    assert!(t.has("player-menu"));
+    t.click("track-1");
+    assert_eq!(t.player.last(), "select Subtitle Some(1)");
+    assert!(!t.has("player-menu"));
+
+    t.player.set(|s| s.time = 2690.0);
+    t.until("the next one on offer", |t| t.has("next-episode"));
+    t.player.set(|s| s.phase = Phase::Ended);
+    t.until("the next episode", |t| {
+        t.rt.state.watching.as_ref().is_some_and(|w| w.id == "series000s1e5" && w.status.phase == Phase::Playing)
+    });
+    t.press(Key::Escape);
+    assert!(t.rt.state.watching.is_none());
+    assert_eq!(t.player.last(), "stop");
+    let server = &t.server;
+    let start = Instant::now();
+    while server.posted("/Sessions/Playing/Stopped").len() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(5), "both stops are reported");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_file_that_will_not_play_is_converted_before_giving_up() {
+    let mut t = Test::home();
+    t.play_next_up();
+    t.player.set(|s| s.phase = Phase::Failed("no decoder".into()));
+    t.until("the second attempt", |t| {
+        t.rt.state.watching.as_ref().is_some_and(|w| w.converting && w.status.phase == Phase::Playing)
+    });
+    t.player.set(|s| s.phase = Phase::Failed("no decoder".into()));
+    t.until("the reason", |t| t.says("no decoder") && t.has("retry"));
+    t.click("player-back");
+    assert!(t.rt.state.watching.is_none());
+}
+
+#[test]
+fn an_idle_page_asks_for_no_more_frames() {
+    let mut t = Test::home();
+    t.pass(3.0);
+    let start = Instant::now();
+    while t.rt.next_wake().is_some_and(|w| w < Duration::from_secs(1)) {
+        t.pass(0.1);
+        assert!(start.elapsed() < Duration::from_secs(5), "home keeps waking up: {:?}", t.rt.next_wake());
+    }
+}

@@ -1,0 +1,14 @@
+[package]
+name = "jellyvision-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytes = "1.12.2"
+jellyvision-core.workspace = true
+jellyvision-player.workspace = true
+rune.workspace = true
+
+[dev-dependencies]
+jellyvision-testserver.workspace = true
+tempfile = "3"

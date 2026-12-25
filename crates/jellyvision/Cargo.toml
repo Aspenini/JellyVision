@@ -1,0 +1,11 @@
+[package]
+name = "jellyvision"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gilrs = "0.11.2"
+jellyvision-core.workspace = true
+jellyvision-player.workspace = true
+jellyvision-ui.workspace = true
+rune.workspace = true

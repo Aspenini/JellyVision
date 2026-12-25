@@ -1,0 +1,167 @@
+//! Video playback behind an interface that knows nothing about the UI.
+//!
+//! A [`Player`] is told what to play and answers with a [`Status`]. Pictures go to a
+//! [`FrameSink`], which the UI implements, on the player's own thread.
+
+mod mpv;
+
+use std::sync::Arc;
+
+pub use mpv::MpvPlayer;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PlayerError {
+    #[error("libmpv wasn't found. Install mpv, or put its library next to JellyVision.")]
+    NotInstalled,
+    #[error("This libmpv is too old")]
+    TooOld,
+    #[error("Video playback couldn't start: {0}")]
+    Failed(String),
+}
+
+/// What to play.
+#[derive(Clone, Default)]
+pub struct Media {
+    pub url: String,
+    pub start: f64,
+    /// Subtitle files that aren't inside the video: address, title, language.
+    pub subtitles: Vec<(String, String, String)>,
+    /// Preferred languages, best first, as ISO 639 codes.
+    pub audio_languages: Vec<String>,
+    pub subtitle_languages: Vec<String>,
+    /// Off keeps subtitles hidden until the user picks one.
+    pub show_subtitles: bool,
+}
+
+/// Addresses can carry a session.
+impl std::fmt::Debug for Media {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Media").field("start", &self.start).finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrackKind {
+    Audio,
+    Subtitle,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Track {
+    pub id: i64,
+    pub kind: TrackKind,
+    pub label: String,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Phase {
+    #[default]
+    Idle,
+    Loading,
+    Playing,
+    Ended,
+    Failed(String),
+}
+
+/// Everything the controls show. Compared as a whole to tell whether anything changed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Status {
+    pub phase: Phase,
+    pub paused: bool,
+    /// Waiting for the network with nothing left to show.
+    pub buffering: bool,
+    pub time: f64,
+    pub duration: f64,
+    /// How far ahead is already downloaded, as a position in the video.
+    pub buffered: f64,
+    pub volume: f64,
+    pub muted: bool,
+    pub speed: f64,
+    pub tracks: Arc<[Track]>,
+    /// The decoder in use, such as `d3d11va-copy`; empty while decoding on the CPU.
+    pub decoder: String,
+    pub dropped_frames: i64,
+}
+
+impl Default for Status {
+    fn default() -> Self {
+        Self {
+            phase: Phase::Idle,
+            paused: false,
+            buffering: false,
+            time: 0.0,
+            duration: 0.0,
+            buffered: 0.0,
+            volume: 100.0,
+            muted: false,
+            speed: 1.0,
+            tracks: Arc::new([]),
+            decoder: String::new(),
+            dropped_frames: 0,
+        }
+    }
+}
+
+/// Every call returns at once; what it did shows up in [`Status`].
+pub trait Player: Send {
+    fn load(&mut self, media: &Media);
+    fn stop(&mut self);
+    fn set_paused(&mut self, paused: bool);
+    /// `exact` lands on the very frame; otherwise the nearest keyframe, which is quick enough to
+    /// follow a finger on the scrub bar.
+    fn seek(&mut self, to: f64, exact: bool);
+    /// Percent; over 100 amplifies.
+    fn set_volume(&mut self, percent: f64);
+    fn set_muted(&mut self, muted: bool);
+    fn set_speed(&mut self, speed: f64);
+    /// `None` turns the kind off.
+    fn select(&mut self, kind: TrackKind, track: Option<i64>);
+    /// The size the video is shown at, in pixels. Frames are never drawn larger than this.
+    fn set_output_size(&mut self, width: u32, height: u32);
+    fn status(&self) -> Status;
+}
+
+/// A finished picture in memory: four bytes a pixel, blue first, the last one meaningless.
+pub struct MemoryFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// A finished picture in video memory. Dropping it hands the texture back to the player.
+#[cfg(windows)]
+pub struct SharedFrame {
+    pub width: u32,
+    pub height: u32,
+    /// An NT handle to a BGRA `ID3D11Texture2D`, the receiver's to close.
+    pub handle: std::os::windows::io::OwnedHandle,
+    pub release: Box<dyn FnOnce() + Send>,
+}
+
+/// Where pictures go. Called on the player's render thread.
+pub trait FrameSink: Send + Sync {
+    fn memory(&self, frame: MemoryFrame);
+    /// A buffer the sink is done with, if it has one, so frames needn't allocate.
+    fn recycled(&self) -> Option<Vec<u8>> {
+        None
+    }
+    /// The graphics adapter that will read [`SharedFrame`]s, or `None` to get [`MemoryFrame`]s.
+    #[cfg(windows)]
+    fn adapter(&self) -> Option<(i32, u32)> {
+        None
+    }
+    #[cfg(windows)]
+    fn shared(&self, _frame: SharedFrame) {}
+    /// Playback stopped: show nothing.
+    fn clear(&self);
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// Plays no sound at all, for tests.
+    pub silent: bool,
+}
+
+/// Called from the player's threads whenever [`Player::status`] may have changed.
+pub type Notify = Arc<dyn Fn() + Send + Sync>;

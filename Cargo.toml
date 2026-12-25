@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+# Rune is pre-release: every bump is a deliberate change of this one revision (dev, 2026-12-23).
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+
+jellyvision-api = { path = "crates/jellyvision-api" }
+jellyvision-cache = { path = "crates/jellyvision-cache" }
+jellyvision-core = { path = "crates/jellyvision-core" }
+jellyvision-player = { path = "crates/jellyvision-player" }
+jellyvision-ui = { path = "crates/jellyvision-ui" }
+jellyvision-testserver = { path = "crates/jellyvision-testserver" }
+
+# Dependencies stay optimised in debug builds, so headless renders and scrolling are realistic.
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+# Rune at this revision stops debug builds ("clean span own mismatch") when a virtual row sits in
+# an unchanged part of the page. Without the check it only repaints that row once more than needed.
+# Try without this at the next bump.
+[profile.dev.package.rune-runtime-paint]
+opt-level = 1
+debug-assertions = false
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "symbols"

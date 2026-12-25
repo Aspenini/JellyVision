@@ -1,0 +1,1128 @@
+use crate::art::Queue;
+use crate::relay::{Address, Relay};
+use crate::{Account, Config, Dirs, Quality, SecretStore};
+use bytes::Bytes;
+use jellyvision_api::{
+    ApiError, AuthResult, Client, Device, ImageRef, Item, ItemKind, MediaSegment, PlayMethod, PlaybackReport, UserData,
+    normalize_server_url, seconds_to_ticks,
+};
+use jellyvision_cache::{Artwork, CacheError, Card, Filter, PendingMark, Sort, Store, sync};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::Duration;
+use tokio::sync::{Notify, mpsc::UnboundedReceiver, mpsc::UnboundedSender, watch};
+use tokio::task::{JoinHandle, JoinSet};
+
+/// Pictures downloaded at once. More only makes each one slower.
+const DOWNLOADS: usize = 6;
+const ROW: usize = 24;
+/// How often a library is checked for changes while the app stays open.
+const RESYNC: Duration = Duration::from_secs(15 * 60);
+
+/// What the UI asks for. Asking for another page of the same sort cancels the one before it.
+#[derive(Clone, Debug)]
+pub enum Command {
+    /// Finds the server and offers a Quick Connect code for it.
+    Connect(String),
+    SignIn {
+        name: String,
+        password: Password,
+    },
+    CancelSignIn,
+    SignOut,
+    Home,
+    Library {
+        id: String,
+        sort: Sort,
+        filter: Filter,
+    },
+    Detail(String),
+    Search(String),
+    Art {
+        image: ImageRef,
+        ahead: bool,
+    },
+    SetFavorite(String, bool),
+    SetPlayed(String, bool),
+    /// Works out how to play an item. `transcode` is the way out when the original won't play.
+    Play {
+        item: String,
+        quality: Quality,
+        from_start: bool,
+        transcode: bool,
+    },
+    Report(Tick),
+    /// Tries the server again now instead of at the next retry.
+    Refresh,
+    SaveConfig(Box<Config>),
+    /// Drops the sender once the settings and playback reports sent before this are through.
+    Flush(mpsc::Sender<()>),
+}
+
+/// Never shows up in a log.
+#[derive(Clone)]
+pub struct Password(pub String);
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Password(..)")
+    }
+}
+
+/// Where playback is, for the server's sake.
+#[derive(Clone, Debug)]
+pub struct Tick {
+    pub playback: Arc<Playback>,
+    pub kind: TickKind,
+    pub time: f64,
+    pub paused: bool,
+    pub muted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TickKind {
+    Start,
+    Progress,
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Network {
+    Online,
+    /// The server can't be reached; what is shown comes from this computer.
+    Offline,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SignInError {
+    BadAddress,
+    Unreachable,
+    WrongPassword,
+    /// The token the server gave couldn't be stored safely.
+    NotSaved(String),
+    Other(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HomeRowKind {
+    Resume,
+    NextUp,
+    Latest,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HomeRow {
+    pub kind: HomeRowKind,
+    /// Empty for the rows that aren't about one library.
+    pub library: String,
+    pub library_name: String,
+    pub items: Arc<[Item]>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Detail {
+    pub item: Item,
+    pub seasons: Vec<Item>,
+    pub episodes: Vec<Item>,
+    pub similar: Vec<Item>,
+}
+
+/// Everything a player needs to start.
+#[derive(Clone)]
+pub struct Playback {
+    pub item: Item,
+    /// On this computer: see `relay`.
+    pub url: String,
+    pub start: f64,
+    /// Address, title and language of subtitles that aren't inside the video.
+    pub subtitles: Vec<(String, String, String)>,
+    pub segments: Vec<MediaSegment>,
+    pub method: PlayMethod,
+    /// The episode after this one.
+    pub next: Option<Item>,
+    source: String,
+    session: Option<String>,
+}
+
+impl std::fmt::Debug for Playback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Playback").field("item", &self.item.name).field("method", &self.method).finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    ServerFound {
+        name: String,
+        quick_connect: Option<String>,
+    },
+    SignInFailed(SignInError),
+    SignedIn(Account),
+    /// The user signed out, or the server no longer accepts the token.
+    SignedOut {
+        expired: bool,
+    },
+    Libraries(Arc<[Item]>),
+    Home(Vec<HomeRow>),
+    Library {
+        id: String,
+        sort: Sort,
+        filter: Filter,
+        cards: Arc<[Card]>,
+        syncing: bool,
+    },
+    Detail(Box<Detail>),
+    DetailFailed(String),
+    SearchResults {
+        query: String,
+        items: Vec<Item>,
+    },
+    Art {
+        image: ImageRef,
+        bytes: Option<Bytes>,
+    },
+    /// The picture was never fetched; ask again if it is still wanted.
+    ArtDropped(ImageRef),
+    /// Watched state or favourite changed, here or on the server.
+    UserData {
+        id: String,
+        data: UserData,
+    },
+    Playable(Arc<Playback>),
+    PlayFailed(String),
+    Network(Network),
+    Error(String),
+}
+
+/// The UI's end. Dropping it stops everything in the background.
+pub struct Engine {
+    commands: UnboundedSender<Command>,
+    events: mpsc::Receiver<Event>,
+    /// `Option` so that dropping can hand it over without waiting for blocking work.
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl Engine {
+    /// `wake` is called from a background thread whenever an event is ready to be picked up.
+    pub fn start(
+        config: Config,
+        dirs: Dirs,
+        secrets: Arc<dyn SecretStore>,
+        device_name: String,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(8)
+            .thread_name("jellyvision")
+            .enable_all()
+            .build()?;
+        let (commands, inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (outbox, events) = mpsc::channel();
+        let out = Out { events: Mutex::new(outbox), wake: Box::new(wake), network: Mutex::new(None) };
+        let device =
+            Device { name: device_name, id: config.device_id.clone(), version: env!("CARGO_PKG_VERSION").into() };
+        let core = Core {
+            config,
+            dirs,
+            secrets,
+            device,
+            out: Arc::new(out),
+            session: None,
+            sign_in: None,
+            connecting: None,
+            approval: None,
+        };
+        runtime.spawn(core.run(inbox));
+        Ok(Self { commands, events, runtime: Some(runtime) })
+    }
+
+    pub fn send(&self, command: Command) {
+        // Only fails once the engine is gone, and with it the app.
+        let _ = self.commands.send(command);
+    }
+
+    pub fn try_event(&self) -> Option<Event> {
+        self.events.try_recv().ok()
+    }
+
+    /// For just before the end: receiving returns once everything sent so far that must not get
+    /// lost has gone through. That can take as long as the server does, so wait elsewhere.
+    pub fn flush(&self) -> mpsc::Receiver<()> {
+        let (done, flushed) = mpsc::channel();
+        self.send(Command::Flush(done));
+        flushed
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+struct Out {
+    events: Mutex<mpsc::Sender<Event>>,
+    wake: Box<dyn Fn() + Send + Sync>,
+    network: Mutex<Option<Network>>,
+}
+
+impl Out {
+    fn send(&self, event: Event) {
+        let _ = self.events.lock().unwrap_or_else(PoisonError::into_inner).send(event);
+        (self.wake)();
+    }
+
+    fn network(&self, now: Network) {
+        let before = self.network.lock().unwrap_or_else(PoisonError::into_inner).replace(now);
+        if before != Some(now) {
+            self.send(Event::Network(now));
+        }
+    }
+}
+
+/// Replacing or dropping it cancels the work.
+#[derive(Default)]
+struct Slot(Option<JoinHandle<()>>);
+
+impl Slot {
+    fn run(&mut self, work: impl Future<Output = ()> + Send + 'static) {
+        self.cancel();
+        self.0 = Some(tokio::spawn(work));
+    }
+
+    fn cancel(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+struct Core {
+    config: Config,
+    dirs: Dirs,
+    secrets: Arc<dyn SecretStore>,
+    device: Device,
+    out: Arc<Out>,
+    session: Option<Session>,
+    sign_in: Option<(Client, String)>,
+    connecting: Option<JoinHandle<Internal>>,
+    /// Waits for Quick Connect beside `connecting`, so a mistyped password doesn't end it.
+    approval: Option<JoinHandle<Internal>>,
+}
+
+/// What a background task asks the main loop to do.
+enum Internal {
+    Found { client: Client, name: String },
+    Authenticated { client: Client, server_name: String, auth: AuthResult },
+    Failed(SignInError),
+}
+
+/// Everything that belongs to one signed-in user and ends with them.
+struct Session {
+    shared: Arc<Shared>,
+    home: Slot,
+    library: Slot,
+    detail: Slot,
+    search: Slot,
+    play: Slot,
+    reports: UnboundedSender<Due>,
+    _sync: Slot,
+    _art: Slot,
+    _relay: Slot,
+}
+
+/// One queue, so that a stop never overtakes the progress before it.
+enum Due {
+    Tick(Tick),
+    Flush(mpsc::Sender<()>),
+}
+
+struct Shared {
+    client: Client,
+    store: Arc<Store>,
+    art: Artwork,
+    relay: Address,
+    out: Arc<Out>,
+    wanted: Mutex<Queue>,
+    art_bell: Notify,
+    /// Bumped when stored library items change, for the open grid to read again.
+    library_version: watch::Sender<u64>,
+    syncing: watch::Sender<bool>,
+    refresh: Notify,
+    expired: Notify,
+}
+
+impl Core {
+    async fn run(mut self, mut inbox: UnboundedReceiver<Command>) {
+        self.restore().await;
+        loop {
+            let expired = async {
+                match &self.session {
+                    Some(s) => s.shared.expired.notified().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                command = inbox.recv() => match command {
+                    Some(command) => self.handle(command).await,
+                    None => return,
+                },
+                () = expired => self.end_session(true).await,
+                done = finished(&mut self.connecting) => self.connected(done).await,
+                done = finished(&mut self.approval) => self.connected(done).await,
+            }
+        }
+    }
+
+    /// Signs in with what was saved, without asking the server: cached pages show at once, and a
+    /// token that no longer works is found out by the first request.
+    async fn restore(&mut self) {
+        let Some(account) = self.config.account.clone() else {
+            return self.out.send(Event::SignedOut { expired: false });
+        };
+        let (secrets, name) = (self.secrets.clone(), account.secret_name());
+        let token = tokio::task::spawn_blocking(move || secrets.read(&name)).await.ok().flatten();
+        let client = normalize_server_url(&account.server).and_then(|url| Client::new(url, self.device.clone()));
+        match (token, client) {
+            (Some(token), Ok(client)) => {
+                let client = client.signed_in(&account.user_id, token);
+                self.begin_session(client, account).await;
+            }
+            _ => self.out.send(Event::SignedOut { expired: true }),
+        }
+    }
+
+    async fn begin_session(&mut self, client: Client, account: Account) {
+        // Ids come from the server; only their letters and digits may name a file.
+        let clean = |s: &str| s.chars().filter(char::is_ascii_alphanumeric).take(64).collect::<String>();
+        let library: PathBuf =
+            self.dirs.cache.join(format!("library-{}-{}.db", clean(&account.server_id), clean(&account.user_id)));
+        let (art_dir, limit) = (self.dirs.cache.join("artwork"), self.config.artwork_limit_mb * 1024 * 1024);
+        let opened = tokio::task::spawn_blocking(move || {
+            Ok::<_, CacheError>((Store::open(&library)?, Artwork::open(art_dir, limit)?))
+        });
+        let (store, art) = match opened.await {
+            Ok(Ok(opened)) => opened,
+            Ok(Err(e)) => return self.out.send(Event::Error(e.to_string())),
+            Err(e) => return self.out.send(Event::Error(e.to_string())),
+        };
+        let relay = match Relay::open().await {
+            Ok(relay) => relay,
+            Err(e) => return self.out.send(Event::Error(e.to_string())),
+        };
+        let mut serve = Slot::default();
+        let address = relay.address();
+        serve.run(relay.serve(client.clone()));
+        let shared = Arc::new(Shared {
+            client,
+            relay: address,
+            store: Arc::new(store),
+            art,
+            out: self.out.clone(),
+            wanted: Mutex::default(),
+            art_bell: Notify::new(),
+            library_version: watch::Sender::new(0),
+            syncing: watch::Sender::new(false),
+            refresh: Notify::new(),
+            expired: Notify::new(),
+        });
+        let (mut sync, mut art) = (Slot::default(), Slot::default());
+        sync.run(shared.clone().keep_in_sync());
+        art.run(shared.clone().fetch_art());
+        // Not in a slot: the last report still goes out while the session is taken down.
+        let (reports, due) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(shared.clone().send_reports(due));
+        self.session = Some(Session {
+            shared,
+            home: Slot::default(),
+            library: Slot::default(),
+            detail: Slot::default(),
+            search: Slot::default(),
+            play: Slot::default(),
+            reports,
+            _sync: sync,
+            _art: art,
+            _relay: serve,
+        });
+        self.out.send(Event::SignedIn(account));
+    }
+
+    async fn end_session(&mut self, expired: bool) {
+        let Some(session) = self.session.take() else { return };
+        if !expired {
+            // Best effort: signing out has to work without the server too.
+            let client = session.shared.client.clone();
+            tokio::spawn(async move { client.sign_out().await });
+        }
+        drop(session);
+        if let Some(account) = self.config.account.take() {
+            let secrets = self.secrets.clone();
+            let _ = tokio::task::spawn_blocking(move || secrets.delete(&account.secret_name())).await;
+        }
+        self.save_config().await;
+        self.out.send(Event::SignedOut { expired });
+    }
+
+    async fn save_config(&self) {
+        let (config, dir) = (self.config.clone(), self.dirs.config.clone());
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || config.save(&dir)).await {
+            self.out.send(Event::Error(format!("Your settings couldn't be saved: {e}")));
+        }
+    }
+
+    fn stop_signing_in(&mut self) {
+        self.sign_in = None;
+        for task in [self.connecting.take(), self.approval.take()].into_iter().flatten() {
+            task.abort();
+        }
+    }
+
+    fn try_connecting(&mut self, work: impl Future<Output = Internal> + Send + 'static) {
+        if let Some(old) = self.connecting.replace(tokio::spawn(work)) {
+            old.abort();
+        }
+    }
+
+    async fn connected(&mut self, what: Internal) {
+        match what {
+            Internal::Failed(e) => self.out.send(Event::SignInFailed(e)),
+            Internal::Found { client, name } => {
+                self.sign_in = Some((client.clone(), name.clone()));
+                let start = match client.quick_connect_enabled().await {
+                    Ok(true) => client.quick_connect_start().await.ok(),
+                    _ => None,
+                };
+                let code = start.as_ref().map(|q| q.code.clone());
+                self.out.send(Event::ServerFound { name: name.clone(), quick_connect: code });
+                if let Some(q) = start {
+                    self.approval = Some(tokio::spawn(async move {
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            match client.quick_connect_poll(&q.secret).await {
+                                Ok(state) if state.authenticated => break,
+                                Ok(_) => {}
+                                Err(e) if e.is_transient() => {}
+                                // The code ran out. The password form is still there.
+                                Err(_) => std::future::pending().await,
+                            }
+                        }
+                        match client.quick_connect_finish(&q.secret).await {
+                            Ok(auth) => Internal::Authenticated { client, server_name: name, auth },
+                            Err(e) => Internal::Failed(sign_in_error(e)),
+                        }
+                    }));
+                }
+            }
+            Internal::Authenticated { client, server_name, auth } => {
+                let account = Account {
+                    server: client.server_url().to_string(),
+                    server_id: auth.server_id.clone(),
+                    server_name,
+                    user_id: auth.user.id.clone(),
+                    user_name: auth.user.name.clone(),
+                };
+                let (secrets, name, token) = (self.secrets.clone(), account.secret_name(), auth.access_token.clone());
+                let saved = tokio::task::spawn_blocking(move || secrets.write(&name, &token)).await;
+                if let Ok(Err(e)) = saved {
+                    return self.out.send(Event::SignInFailed(SignInError::NotSaved(e)));
+                }
+                self.stop_signing_in();
+                self.config.account = Some(account.clone());
+                self.save_config().await;
+                self.begin_session(client.signed_in(&auth.user.id, &auth.access_token), account).await;
+            }
+        }
+    }
+
+    async fn handle(&mut self, command: Command) {
+        match command {
+            Command::Connect(address) => {
+                let client = normalize_server_url(&address).and_then(|url| Client::new(url, self.device.clone()));
+                let Ok(client) = client else {
+                    return self.out.send(Event::SignInFailed(SignInError::BadAddress));
+                };
+                self.stop_signing_in();
+                self.try_connecting(async move {
+                    match client.public_info().await {
+                        Ok(info) => Internal::Found { client, name: info.server_name },
+                        // Something answered, but not a Jellyfin server.
+                        Err(ApiError::Offline) => Internal::Failed(SignInError::Unreachable),
+                        Err(_) => Internal::Failed(SignInError::BadAddress),
+                    }
+                });
+            }
+            Command::SignIn { name, password } => {
+                let Some((client, server_name)) = self.sign_in.clone() else { return };
+                self.try_connecting(async move {
+                    match client.sign_in(&name, &password.0).await {
+                        Ok(auth) => Internal::Authenticated { client, server_name, auth },
+                        Err(e) => Internal::Failed(sign_in_error(e)),
+                    }
+                });
+            }
+            Command::CancelSignIn => self.stop_signing_in(),
+            Command::SignOut => self.end_session(false).await,
+            Command::SaveConfig(config) => {
+                // The UI's copy may be older than a sign-in that has just finished.
+                let account = self.config.account.take();
+                self.config = Config { account, device_id: self.config.device_id.clone(), ..*config };
+                self.save_config().await;
+            }
+            command => {
+                if let Some(session) = &mut self.session {
+                    session.handle(command);
+                }
+            }
+        }
+    }
+}
+
+/// Waits for a task that may not be there, and clears it once it is done.
+async fn finished(task: &mut Option<JoinHandle<Internal>>) -> Internal {
+    loop {
+        let Some(running) = task else { return std::future::pending().await };
+        let done = running.await;
+        *task = None;
+        if let Ok(done) = done {
+            return done;
+        }
+    }
+}
+
+fn sign_in_error(e: ApiError) -> SignInError {
+    match e {
+        ApiError::Unauthorized => SignInError::WrongPassword,
+        ApiError::Offline => SignInError::Unreachable,
+        e => SignInError::Other(e.to_string()),
+    }
+}
+
+impl Session {
+    fn handle(&mut self, command: Command) {
+        let shared = self.shared.clone();
+        match command {
+            Command::Home => self.home.run(async move { shared.home().await }),
+            Command::Library { id, sort, filter } => {
+                self.library.run(async move { shared.library(id, sort, filter).await });
+            }
+            Command::Detail(id) => self.detail.run(async move { shared.detail(id).await }),
+            Command::Search(query) => self.search.run(async move { shared.search(query).await }),
+            Command::Art { image, ahead } => {
+                let dropped = shared.wanted.lock().unwrap_or_else(PoisonError::into_inner).push(image, ahead);
+                if let Some(image) = dropped {
+                    shared.out.send(Event::ArtDropped(image));
+                }
+                shared.art_bell.notify_one();
+            }
+            // These aren't tied to a page: leaving it must not undo a click.
+            Command::SetFavorite(id, on) => {
+                drop(tokio::spawn(async move { shared.mark(id, PendingMark::Favorite, on).await }))
+            }
+            Command::SetPlayed(id, on) => {
+                drop(tokio::spawn(async move { shared.mark(id, PendingMark::Played, on).await }))
+            }
+            Command::Play { item, quality, from_start, transcode } => self.play.run(async move {
+                match shared.playback(&item, quality, from_start, transcode).await {
+                    Ok(playback) => shared.out.send(Event::Playable(Arc::new(playback))),
+                    Err(e) => {
+                        shared.note(&e);
+                        shared.out.send(Event::PlayFailed(e.to_string()));
+                    }
+                }
+            }),
+            // Only fails if the task sending them panicked, and then there is nothing left to do.
+            Command::Report(tick) => drop(self.reports.send(Due::Tick(tick))),
+            Command::Flush(done) => drop(self.reports.send(Due::Flush(done))),
+            Command::Refresh => shared.refresh.notify_one(),
+            Command::Connect(_)
+            | Command::SignIn { .. }
+            | Command::CancelSignIn
+            | Command::SignOut
+            | Command::SaveConfig(_) => {}
+        }
+    }
+}
+
+impl Shared {
+    /// Learns from a failure whether the server is away or has thrown us out.
+    fn note(&self, e: &CacheError) {
+        match e {
+            CacheError::Api(ApiError::Unauthorized) => self.expired.notify_one(),
+            CacheError::Api(e) if e.is_transient() => self.out.network(Network::Offline),
+            _ => {}
+        }
+    }
+
+    /// The answer to a request, with the connection state brought up to date either way.
+    fn heard<T>(&self, answer: Result<T, ApiError>) -> Option<T> {
+        match answer {
+            Ok(value) => {
+                self.out.network(Network::Online);
+                Some(value)
+            }
+            Err(e) => {
+                self.note(&e.into());
+                None
+            }
+        }
+    }
+
+    async fn db<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Store) -> Result<T, CacheError> + Send + 'static,
+    ) -> Option<T> {
+        match sync::blocking(&self.store, f).await {
+            Ok(value) => Some(value),
+            Err(e) => {
+                self.out.send(Event::Error(e.to_string()));
+                None
+            }
+        }
+    }
+
+    async fn list(&self, name: impl Into<String>) -> Option<Vec<Item>> {
+        let name = name.into();
+        self.db(move |s| s.list(&name)).await.flatten()
+    }
+
+    async fn put_list(&self, name: impl Into<String>, items: Vec<Item>) {
+        let name = name.into();
+        self.db(move |s| s.put_list(&name, &items)).await;
+    }
+
+    // ---- Pages: cached first, then the server's word ----
+
+    async fn home(&self) {
+        let cached = self.home_from_cache().await;
+        if !cached.is_empty() {
+            self.out.send(Event::Home(cached.clone()));
+        }
+        let (views, resume, next) =
+            tokio::join!(self.client.views(), self.client.resume(ROW), self.client.next_up(ROW));
+        if let Some(items) = self.heard(resume) {
+            self.put_list("resume", items).await;
+        }
+        if let Some(items) = self.heard(next) {
+            self.put_list("next-up", items).await;
+        }
+        if let Some(views) = self.heard(views) {
+            let mut latest = JoinSet::new();
+            for id in views.iter().filter(|v| shows_latest(v)).map(|v| v.id.clone()) {
+                let client = self.client.clone();
+                latest.spawn(async move { (client.latest(&id, ROW).await, id) });
+            }
+            self.put_list("views", views.clone()).await;
+            self.out.send(Event::Libraries(views.into()));
+            while let Some(done) = latest.join_next().await {
+                if let Ok((Ok(items), id)) = done {
+                    self.put_list(format!("latest/{id}"), items).await;
+                }
+            }
+        }
+        let fresh = self.home_from_cache().await;
+        if fresh != cached || cached.is_empty() {
+            self.out.send(Event::Home(fresh));
+        }
+    }
+
+    async fn home_from_cache(&self) -> Vec<HomeRow> {
+        let mut rows = Vec::new();
+        for (kind, name) in [(HomeRowKind::Resume, "resume"), (HomeRowKind::NextUp, "next-up")] {
+            let items = self.list(name).await.unwrap_or_default();
+            rows.push(HomeRow { kind, library: String::new(), library_name: String::new(), items: items.into() });
+        }
+        let views = self.list("views").await.unwrap_or_default();
+        if !views.is_empty() {
+            self.out.send(Event::Libraries(views.clone().into()));
+        }
+        for view in views.into_iter().filter(shows_latest) {
+            let items = self.list(format!("latest/{}", view.id)).await.unwrap_or_default();
+            rows.push(HomeRow {
+                kind: HomeRowKind::Latest,
+                library: view.id,
+                library_name: view.name,
+                items: items.into(),
+            });
+        }
+        rows.retain(|r| !r.items.is_empty());
+        rows
+    }
+
+    /// Stays with the page for as long as it is open, sending it again as the sync fills it in.
+    async fn library(&self, id: String, sort: Sort, filter: Filter) {
+        let (mut version, mut syncing) = (self.library_version.subscribe(), self.syncing.subscribe());
+        let mut last: Option<(Arc<[Card]>, bool)> = None;
+        loop {
+            version.borrow_and_update();
+            let busy = *syncing.borrow_and_update();
+            let library = id.clone();
+            let Some(cards) = self.db(move |s| s.cards(&library, sort, filter)).await else { return };
+            let cards: Arc<[Card]> = cards.into();
+            if last.as_ref().is_none_or(|(c, b)| *c != cards || *b != busy) {
+                self.out.send(Event::Library { id: id.clone(), sort, filter, cards: cards.clone(), syncing: busy });
+                last = Some((cards, busy));
+            }
+            // A first sync stores a page several times a second; redrawing the grid needn't keep up.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let changed = tokio::select! {
+                c = version.changed() => c,
+                c = syncing.changed() => c,
+            };
+            if changed.is_err() {
+                return;
+            }
+        }
+    }
+
+    async fn detail(&self, id: String) {
+        let cached = self.detail_from_cache(&id).await;
+        if let Some(detail) = &cached {
+            self.out.send(Event::Detail(Box::new(detail.clone())));
+        }
+        let item = match self.client.item(&id).await {
+            Ok(item) => item,
+            Err(e) => {
+                let e = e.into();
+                self.note(&e);
+                if cached.is_none() {
+                    self.out.send(Event::DetailFailed(id));
+                }
+                return;
+            }
+        };
+        self.out.network(Network::Online);
+        let series = series_of(&item);
+        self.db(move |s| s.put(&[item], None)).await;
+        let (similar, children) = tokio::join!(self.client.similar(&id, 16), async {
+            match &series {
+                Some(s) => Some(tokio::join!(self.client.seasons(s), self.client.episodes(s))),
+                None => None,
+            }
+        });
+        if let Some(items) = self.heard(similar) {
+            self.put_list(format!("similar/{id}"), items).await;
+        }
+        if let (Some(series), Some((seasons, episodes))) = (series, children) {
+            for (kind, items) in [(ItemKind::Season, seasons), (ItemKind::Episode, episodes)] {
+                let Some(items) = self.heard(items) else { continue };
+                let series = series.clone();
+                self.db(move |s| {
+                    s.put(&items, None)?;
+                    s.retain_children(&series, kind, &items)
+                })
+                .await;
+            }
+        }
+        let fresh = self.detail_from_cache(&id).await;
+        if let Some(detail) = fresh.filter(|f| cached.as_ref() != Some(f)) {
+            self.out.send(Event::Detail(Box::new(detail)));
+        }
+    }
+
+    async fn detail_from_cache(&self, id: &str) -> Option<Detail> {
+        let id = id.to_owned();
+        self.db(move |s| {
+            let Some(item) = s.item(&id)? else { return Ok(None) };
+            let series = series_of(&item);
+            let children = |kind| series.as_deref().map_or(Ok(Vec::new()), |series| s.children(series, kind));
+            Ok(Some(Detail {
+                seasons: children(ItemKind::Season)?,
+                episodes: children(ItemKind::Episode)?,
+                similar: s.list(&format!("similar/{id}"))?.unwrap_or_default(),
+                item,
+            }))
+        })
+        .await
+        .flatten()
+    }
+
+    async fn search(&self, query: String) {
+        let text = query.clone();
+        if let Some(items) = self.db(move |s| s.search(&text, 120)).await {
+            self.out.send(Event::SearchResults { query, items });
+        }
+    }
+
+    // ---- Marks ----
+
+    /// Shows the change at once and tells the server when it can hear it.
+    async fn mark(&self, id: String, mark: PendingMark, on: bool) {
+        let item = id.clone();
+        let changed = self
+            .db(move |s| {
+                s.queue_mark(&item, mark, on)?;
+                s.update_user_data(&item, |d| match mark {
+                    PendingMark::Favorite => d.is_favorite = on,
+                    PendingMark::Played => {
+                        d.played = on;
+                        d.playback_position_ticks = 0;
+                        d.played_percentage = None;
+                        if on {
+                            d.unplayed_item_count = d.unplayed_item_count.map(|_| 0);
+                        }
+                    }
+                })
+            })
+            .await
+            .flatten();
+        if let Some(item) = changed {
+            self.out.send(Event::UserData { id, data: item.user_data });
+            self.library_version.send_modify(|v| *v += 1);
+        }
+        self.send_marks().await;
+    }
+
+    async fn send_marks(&self) {
+        for (id, mark, on) in self.db(|s| s.queued_marks()).await.unwrap_or_default() {
+            let answer = match mark {
+                PendingMark::Favorite => self.client.set_favorite(&id, on).await,
+                PendingMark::Played => self.client.set_played(&id, on).await,
+            };
+            let data = match answer {
+                Ok(data) => Some(data),
+                Err(e) if e.is_transient() || matches!(e, ApiError::Unauthorized) => return self.note(&e.into()),
+                // The server has made up its mind, say because the item is gone: don't ask forever.
+                Err(_) => None,
+            };
+            self.out.network(Network::Online);
+            let item = id.clone();
+            self.db(move |s| {
+                s.unqueue_mark(&item, mark, on)?;
+                match data {
+                    Some(data) => s.update_user_data(&item, |d| *d = data).map(drop),
+                    None => Ok(()),
+                }
+            })
+            .await;
+        }
+    }
+
+    // ---- Playback ----
+
+    async fn playback(
+        &self,
+        id: &str,
+        quality: Quality,
+        from_start: bool,
+        transcode: bool,
+    ) -> Result<Playback, CacheError> {
+        let (item, info, segments) = tokio::join!(
+            self.client.item(id),
+            self.client.playback_info(id, quality.max_bitrate(), !transcode),
+            // Only there from Jellyfin 10.10 on, and only a convenience.
+            self.client.segments(id),
+        );
+        let (item, info) = (item?, info?);
+        self.out.network(Network::Online);
+        let source = info
+            .media_sources
+            .iter()
+            .find(|s| s.supports_direct_play && !transcode)
+            .or(info.media_sources.first())
+            .ok_or(ApiError::Status(404))?;
+        let (url, method) = match &source.transcoding_url {
+            Some(url) if transcode || !source.supports_direct_play => {
+                (self.client.resolve(url)?, PlayMethod::Transcode)
+            }
+            _ => (self.client.direct_url(id, source, info.play_session_id.as_deref())?, PlayMethod::DirectPlay),
+        };
+        let subtitles = source
+            .media_streams
+            .iter()
+            .filter(|s| s.kind == "Subtitle" && s.is_external)
+            .filter_map(|s| {
+                let url = self.client.resolve(s.delivery_url.as_deref()?).ok()?;
+                let title = s.display_title.clone().unwrap_or_else(|| "External".into());
+                Some((self.relay.of(&url), title, s.language.clone().unwrap_or_default()))
+            })
+            .collect();
+        let next = match (&item.series_id, item.kind) {
+            (Some(series), ItemKind::Episode) => self.next_episode(series, id).await,
+            _ => None,
+        };
+        let position = jellyvision_api::ticks_to_seconds(item.user_data.playback_position_ticks);
+        Ok(Playback {
+            url: self.relay.of(&url),
+            start: if from_start { 0.0 } else { position },
+            subtitles,
+            segments: segments.unwrap_or_default(),
+            method,
+            next,
+            source: source.id.clone(),
+            session: info.play_session_id.clone(),
+            item,
+        })
+    }
+
+    async fn next_episode(&self, series: &str, id: &str) -> Option<Item> {
+        let after = |mut episodes: Vec<Item>| {
+            let at = episodes.iter().position(|e| e.id == id)?;
+            (at + 1 < episodes.len()).then(|| (episodes.swap_remove(at + 1), episodes.swap_remove(at)))
+        };
+        let key = series.to_owned();
+        let stored = self.db(move |s| s.children(&key, ItemKind::Episode)).await?;
+        // Home rows store single episodes, so there may be gaps until the series' page was opened.
+        // Only a direct successor is certain.
+        if let Some((next, this)) = after(stored)
+            && next.parent_index_number == this.parent_index_number
+            && next.index_number.zip(this.index_number).is_some_and(|(n, t)| n == t + 1)
+        {
+            return Some(next);
+        }
+        after(self.client.episodes(series).await.ok()?).map(|(next, _)| next)
+    }
+
+    async fn send_reports(self: Arc<Self>, mut due: UnboundedReceiver<Due>) {
+        while let Some(next) = due.recv().await {
+            match next {
+                // Outdated by what came in while the server was slow to answer.
+                Due::Tick(t) if t.kind == TickKind::Progress && !due.is_empty() => {}
+                Due::Tick(tick) => self.report(tick).await,
+                Due::Flush(done) => drop(done),
+            }
+        }
+    }
+
+    async fn report(&self, tick: Tick) {
+        let p = &tick.playback;
+        let report = PlaybackReport {
+            item_id: p.item.id.clone(),
+            media_source_id: p.source.clone(),
+            play_session_id: p.session.clone(),
+            position_ticks: seconds_to_ticks(tick.time),
+            is_paused: tick.paused,
+            is_muted: tick.muted,
+            can_seek: true,
+            play_method: p.method,
+            audio_stream_index: None,
+            subtitle_stream_index: None,
+        };
+        let id = p.item.id.clone();
+        let keep = async |data: UserData| {
+            let (item, stored) = (id.clone(), data.clone());
+            self.db(move |s| s.update_user_data(&item, |d| *d = stored)).await;
+            self.out.send(Event::UserData { id: id.clone(), data });
+            self.library_version.send_modify(|v| *v += 1);
+        };
+        if tick.kind == TickKind::Stop {
+            // Our own idea of the place first: the server may be gone, or the app before it answers.
+            let total = p.item.run_time_ticks.filter(|t| *t > 0);
+            let percent = total.map(|t| report.position_ticks as f64 / t as f64 * 100.0);
+            let before = p.item.user_data.clone();
+            // Past nine tenths Jellyfin calls it watched, unless its owner chose otherwise.
+            keep(if percent.is_some_and(|p| p > 90.0) {
+                UserData { playback_position_ticks: 0, played_percentage: None, played: true, ..before }
+            } else {
+                UserData { playback_position_ticks: report.position_ticks, played_percentage: percent, ..before }
+            })
+            .await;
+        }
+        let sent = match tick.kind {
+            TickKind::Start => self.client.report_start(&report).await,
+            TickKind::Progress => self.client.report_progress(&report).await,
+            TickKind::Stop => self.client.report_stop(&report).await,
+        };
+        self.heard(sent);
+        if tick.kind != TickKind::Stop {
+            return;
+        }
+        // Whether it now counts as watched is the server's call.
+        if let Ok(item) = self.client.item(&id).await {
+            keep(item.user_data).await;
+        }
+    }
+
+    // ---- Background work ----
+
+    /// Syncs every library, then again now and then; sooner, and ever more patiently, while the
+    /// server is away.
+    async fn keep_in_sync(self: Arc<Self>) {
+        let mut retry = Duration::from_secs(5);
+        loop {
+            self.syncing.send_replace(true);
+            let result = self.sync_once().await;
+            self.syncing.send_replace(false);
+            let wait = match result {
+                Ok(()) => {
+                    self.out.network(Network::Online);
+                    retry = Duration::from_secs(5);
+                    RESYNC
+                }
+                Err(e) => {
+                    self.note(&e);
+                    let wait = retry;
+                    retry = (retry * 2).min(Duration::from_secs(5 * 60));
+                    wait
+                }
+            };
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = self.refresh.notified() => {}
+            }
+        }
+    }
+
+    async fn sync_once(&self) -> Result<(), CacheError> {
+        let views = self.client.views().await?;
+        self.out.network(Network::Online);
+        self.send_marks().await;
+        for view in &views {
+            let bump = || self.library_version.send_modify(|v| *v += 1);
+            sync::library(&self.store, &self.client, view, bump).await?;
+        }
+        Ok(())
+    }
+
+    async fn fetch_art(self: Arc<Self>) {
+        let mut downloads = JoinSet::new();
+        loop {
+            while downloads.len() < DOWNLOADS {
+                let next = self.wanted.lock().unwrap_or_else(PoisonError::into_inner).pop();
+                let Some(image) = next else { break };
+                let shared = self.clone();
+                downloads.spawn(async move {
+                    let bytes = match shared.art.fetch(&shared.client, &image).await {
+                        Ok(bytes) => Some(bytes),
+                        Err(e) => {
+                            shared.note(&e);
+                            None
+                        }
+                    };
+                    shared.out.send(Event::Art { image, bytes });
+                });
+            }
+            tokio::select! {
+                () = self.art_bell.notified(), if downloads.len() < DOWNLOADS => {}
+                Some(_) = downloads.join_next() => {}
+            }
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.shared.wanted.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+}
+
+fn shows_latest(view: &Item) -> bool {
+    matches!(view.collection_type.as_deref(), Some("movies" | "tvshows" | "homevideos" | "musicvideos") | None)
+}
+
+/// The series whose seasons and episodes belong on this item's page.
+fn series_of(item: &Item) -> Option<String> {
+    match item.kind {
+        ItemKind::Series => Some(item.id.clone()),
+        ItemKind::Season | ItemKind::Episode => item.series_id.clone(),
+        _ => None,
+    }
+}

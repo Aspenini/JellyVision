@@ -1,0 +1,392 @@
+use crate::format;
+use crate::icons::*;
+use crate::parts::Room;
+use crate::state::Ui;
+use crate::theme::font;
+use crate::watch::{Menu, Watching};
+use jellyvision_player::{Phase, TrackKind};
+use rune::{Color, Cursor, Drag, El, Icon, Phase as Press, SurfaceFit, Transition, Tx, col, el, icon, row, text};
+use std::f32::consts::PI;
+
+const SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+
+/// The player is dark whatever the theme: it belongs to the film.
+fn white(alpha: f32) -> Color {
+    Color::srgb(0xFFFFFF).alpha(alpha)
+}
+
+pub(super) fn view(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
+    let px = |points: f32| (points * s.density.get()).round().max(1.0) as u32;
+    s.video.set_output_size(px(room.w), px(room.h));
+    let mut out = el()
+        .key("player")
+        .pin(Some(0.0), Some(0.0), None, None)
+        .size(room.w, room.h)
+        .fill(Color::srgb(0))
+        .on_pointer_move_local(|s: &mut Ui, _, tx| s.show_controls(tx))
+        .on_wheel(|s: &mut Ui, wheel, tx| {
+            s.set_volume(s.config.volume + f64::from(wheel.dy * 0.05).clamp(-4.0, 4.0), tx);
+            true
+        })
+        .child(
+            el().key("picture")
+                .pin(Some(0.0), Some(0.0), None, None)
+                .size(room.w, room.h)
+                .native_surface(&*s.video.surface, SurfaceFit::Fit)
+                .on_press(|s: &mut Ui, tx: &mut Tx| {
+                    if s.watching.as_ref().is_some_and(|w| w.menu.is_some()) {
+                        s.close_menu();
+                    } else {
+                        s.toggle_pause(tx);
+                    }
+                }),
+        );
+    if let Some(why) = &w.error {
+        out = out.child(failure(room, why));
+    } else if w.is_waiting() {
+        let what = if w.converting { "The server is converting this for playback" } else { "Loading" };
+        out = out.child(
+            col()
+                .pin(Some(0.0), Some(0.0), None, None)
+                .size(room.w, room.h)
+                .center()
+                .inert()
+                .child(text(what).key("waiting").role("status").font(font::HEADING).color(white(0.85))),
+        );
+    }
+    if w.controls || w.error.is_some() {
+        out = out.child(top(w, room)).child(bottom(s, w, room, full));
+    }
+    let lift = if w.controls { 150.0 } else { 40.0 };
+    let offer = if let Some(next) = w.up_next() {
+        let label = format!("Next: {}  {}", format::episode_number(next).unwrap_or_default(), next.name);
+        Some(pill("next-episode", &NEXT, label).on_press(|s: &mut Ui, tx: &mut Tx| s.play_next(tx)))
+    } else {
+        w.intro_end()
+            .map(|end| pill("skip-intro", &NEXT, "Skip intro".into()).on_press(move |s: &mut Ui| s.seek(end, true)))
+    };
+    out.children(offer.map(|o| o.pin(None, None, Some(room.gutter), Some(lift)).max_w(room.w - room.gutter * 2.0)))
+}
+
+fn pill(key: &str, glyph: &'static Icon, label: String) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.clone())
+        .h(48.0)
+        .px(20.0)
+        .gap(10.0)
+        .items_center()
+        .radius(24.0)
+        .fill(white(0.96))
+        .press_scale(0.97)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .child(icon(glyph, 17.0).color(Color::srgb(0)))
+        .child(text(label).font(font::BUTTON).color(Color::srgb(0)).truncate())
+}
+
+fn control(key: &str, glyph: &'static Icon, label: &str, size: f32) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .size(size, size)
+        .center()
+        .radius(size / 2.0)
+        .hover(white(0.14))
+        .press_scale(0.92)
+        .focusable(true)
+        .focus_ring(2.5, 0.0, white(0.95))
+        .cursor(Cursor::Pointer)
+        .child(icon(glyph, size * 0.5).color(white(1.0)))
+}
+
+fn top(w: &Watching, room: Room) -> El {
+    let under = w.playback.as_ref().map(|p| &p.item).filter(|i| i.series_name.is_some());
+    let under = under.map(|i| format!("{}  {}", format::episode_number(i).unwrap_or_default(), i.name));
+    row()
+        .key("player-top")
+        .pin(Some(0.0), Some(0.0), None, None)
+        .w(room.w)
+        .px(room.gutter)
+        .pt(20.0)
+        .pb(56.0)
+        .gap(12.0)
+        .items_center()
+        .linear_gradient(PI, [(0.0, Color::srgb(0).alpha(0.72)), (1.0, Color::srgb(0).alpha(0.0))])
+        .transition(Transition::opacity())
+        .child(
+            control("player-back", &BACK, "Stop and go back", 46.0)
+                .on_press(|s: &mut Ui, tx: &mut Tx| s.stop_watching(tx)),
+        )
+        .child(
+            col()
+                .gap(2.0)
+                .child(text(w.title.clone()).font(font::HEADING).color(white(1.0)).max_w(room.w * 0.7).truncate())
+                .children(under.map(|u| text(u).font(font::META).color(white(0.78)).max_w(room.w * 0.7).truncate())),
+        )
+}
+
+fn bottom(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
+    let paused = w.status.paused || w.status.phase == Phase::Ended;
+    let (time, duration) = (w.time(), w.duration());
+    let inner = room.w - room.gutter * 2.0;
+    let tracks = |kind| w.status.tracks.iter().filter(|t| t.kind == kind).count();
+    // In a narrow window the time moves up, and skipping is left to the bar.
+    let compact = room.w < 760.0;
+    let clock = || {
+        let times = format!("{}  /  {}", format::clock(time), format::clock(duration));
+        text(times).font(font::TIME).color(white(0.9))
+    };
+    let mut left = row().gap(4.0).items_center().child(
+        control("player-toggle", if paused { &PLAY } else { &PAUSE }, if paused { "Play" } else { "Pause" }, 56.0)
+            .on_press(|s: &mut Ui, tx: &mut Tx| s.toggle_pause(tx)),
+    );
+    if !compact {
+        left = left.child(jump("player-back-10", "−10", "Back 10 seconds", -10.0)).child(jump(
+            "player-on-10",
+            "+10",
+            "Forward 10 seconds",
+            10.0,
+        ));
+    }
+    let left = left
+        .children(w.playback.as_ref().and_then(|p| p.next.as_ref()).map(|_| {
+            control("player-next", &NEXT, "Next episode", 46.0).on_press(|s: &mut Ui, tx: &mut Tx| s.play_next(tx))
+        }))
+        .children((!compact).then(|| clock().ml(10.0)));
+    let mut right = row().gap(4.0).items_center();
+    if !compact {
+        right = right.child(volume(s, w));
+    }
+    if tracks(TrackKind::Audio) > 1 {
+        right = right.child(menu_button("player-audio", &AUDIO, "Audio", Menu::Audio));
+    }
+    if tracks(TrackKind::Subtitle) > 0 {
+        right = right.child(menu_button("player-subtitles", &SUBTITLES, "Subtitles", Menu::Subtitles));
+    }
+    right = right.child(menu_button("player-speed", &SPEED, "Speed", Menu::Speed)).child(
+        control(
+            "player-full",
+            if full { &WINDOWED } else { &FULL },
+            if full { "Leave full screen" } else { "Full screen" },
+            46.0,
+        )
+        .on_press(|_: &mut Ui, tx: &mut Tx| tx.toggle_full_screen()),
+    );
+    col()
+        .key("player-bottom")
+        .pin(Some(0.0), None, None, Some(0.0))
+        .w(room.w)
+        .px(room.gutter)
+        .pt(80.0)
+        .pb(20.0)
+        .gap(8.0)
+        .linear_gradient(PI, [(0.0, Color::srgb(0).alpha(0.0)), (1.0, Color::srgb(0).alpha(0.82))])
+        .transition(Transition::opacity())
+        .children(compact.then(clock))
+        .child(scrub(w, inner))
+        .child(row().w_full().justify_between().items_center().child(left).child(right))
+        .children(w.menu.map(|m| menu(w, m, room)))
+}
+
+fn jump(key: &str, face: &str, label: &str, by: f64) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .size(46.0, 46.0)
+        .center()
+        .radius(23.0)
+        .hover(white(0.14))
+        .press_scale(0.92)
+        .focusable(true)
+        .focus_ring(2.5, 0.0, white(0.95))
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut Ui, tx: &mut Tx| s.skip(by, tx))
+        .child(text(face.to_owned()).font(font::BUTTON).color(white(1.0)))
+}
+
+/// A track to drag along: where playback is, or how loud.
+fn slider(key: &str, label: &str, w: f32, part: f32, ahead: f32) -> El {
+    let part = part.clamp(0.0, 1.0);
+    let bar = |to: f32, alpha: f32| {
+        el().pin(Some(0.0), Some(12.0), None, None)
+            .size((w * to.clamp(0.0, 1.0)).max(0.0), 4.0)
+            .radius(2.0)
+            .fill(white(alpha))
+            .a11y_hidden()
+    };
+    el().key(key.to_owned())
+        .role("slider")
+        .label(label.to_owned())
+        .size(w, 28.0)
+        .radius(6.0)
+        .focusable(true)
+        .focus_ring(2.5, 0.0, white(0.95))
+        .cursor(Cursor::Pointer)
+        .child(bar(1.0, 0.24))
+        .child(bar(ahead, 0.28))
+        .child(bar(part, 1.0))
+        .child(
+            el().pin(Some(w * part - 7.0), Some(7.0), None, None)
+                .size(14.0, 14.0)
+                .radius(7.0)
+                .fill(white(1.0))
+                .a11y_hidden(),
+        )
+}
+
+fn scrub(w: &Watching, width: f32) -> El {
+    let (time, duration) = (w.time(), w.duration());
+    let part = |t: f64| if duration > 0.0 { (t / duration) as f32 } else { 0.0 };
+    slider("player-scrub", "Position", width, part(time), part(w.status.buffered))
+        .range_value(time, 0.0, duration.max(1.0))
+        .a11y_value(format!("{} of {}", format::clock(time), format::clock(duration)))
+        .on_step(|s: &mut Ui, steps, tx| s.skip(f64::from(steps) * 10.0, tx))
+        .on_set_value(|s: &mut Ui, to, _| s.seek(to, true))
+        .on_drag(move |s: &mut Ui, d: &mut Drag, tx| {
+            let Some(w) = &mut s.watching else { return };
+            let to = f64::from((d.x / d.w).clamp(0.0, 1.0)) * w.duration();
+            match d.phase {
+                Press::Up => {
+                    w.scrub = None;
+                    if !d.cancelled() {
+                        w.status.time = to;
+                        s.seek(to, true);
+                    }
+                }
+                _ => {
+                    // Nearby pictures while the hand moves; the exact one when it lets go.
+                    let far = w.scrub.is_none_or(|at| (at - to).abs() > w.duration() / 400.0);
+                    if far {
+                        w.scrub = Some(to);
+                        s.seek(to, false);
+                    }
+                    tx.instant();
+                }
+            }
+        })
+}
+
+fn volume(s: &Ui, w: &Watching) -> El {
+    let level = if w.status.muted { 0.0 } else { s.config.volume };
+    row()
+        .gap(6.0)
+        .items_center()
+        .mr(8.0)
+        .child(
+            control(
+                "player-mute",
+                if level == 0.0 { &MUTED } else { &VOLUME },
+                if w.status.muted { "Unmute" } else { "Mute" },
+                46.0,
+            )
+            .on_press(|s: &mut Ui, tx: &mut Tx| s.toggle_mute(tx)),
+        )
+        .child(
+            slider("player-volume", "Volume", 96.0, (level / 100.0) as f32, 0.0)
+                .range_value(level, 0.0, 100.0)
+                .on_step(|s: &mut Ui, steps, tx| s.set_volume(s.config.volume + f64::from(steps) * 5.0, tx))
+                .on_set_value(|s: &mut Ui, to, tx| s.set_volume(to, tx))
+                .on_drag(|s: &mut Ui, d: &mut Drag, tx| {
+                    s.set_volume(f64::from((d.x / d.w).clamp(0.0, 1.0)) * 100.0, tx);
+                    tx.instant();
+                }),
+        )
+}
+
+fn menu_button(key: &str, glyph: &'static Icon, label: &str, which: Menu) -> El {
+    control(key, glyph, label, 46.0).on_press(move |s: &mut Ui, tx: &mut Tx| {
+        if let Some(w) = &mut s.watching {
+            w.menu = if w.menu == Some(which) { None } else { Some(which) };
+        }
+        s.show_controls(tx);
+        // `show_controls` thinks nothing visible changed while the controls are already up.
+        tx.focus_when_shown("menu-chosen", tx.focus_visible());
+    })
+}
+
+fn menu(w: &Watching, which: Menu, room: Room) -> El {
+    let line = |key: String, label: String, on: bool| {
+        row()
+            .key(if on { "menu-chosen".to_owned() } else { key })
+            .role("menuitemradio")
+            .checked(on)
+            .label(label.clone())
+            .h(44.0)
+            .px(14.0)
+            .gap(12.0)
+            .items_center()
+            .radius(10.0)
+            .hover(white(0.1))
+            .focusable(true)
+            .focus_ring(2.5, -2.0, white(0.95))
+            .cursor(Cursor::Pointer)
+            .child(if on { icon(&CHECK, 18.0).color(white(1.0)) } else { el().size(18.0, 18.0) })
+            .child(text(label).font(font::CARD).color(white(if on { 1.0 } else { 0.82 })).truncate())
+    };
+    let tracks = |kind: TrackKind| {
+        w.status.tracks.iter().filter(move |t| t.kind == kind).map(move |t| {
+            let id = t.id;
+            line(format!("track-{id}"), t.label.clone(), t.selected).on_press(move |s: &mut Ui| {
+                s.video.with(|p| p.select(kind, Some(id)));
+                s.close_menu();
+            })
+        })
+    };
+    let lines: Vec<El> = match which {
+        Menu::Audio => tracks(TrackKind::Audio).collect(),
+        Menu::Subtitles => {
+            let none = !w.status.tracks.iter().any(|t| t.kind == TrackKind::Subtitle && t.selected);
+            let off = line("track-off".into(), "Off".into(), none).on_press(|s: &mut Ui| {
+                s.video.with(|p| p.select(TrackKind::Subtitle, None));
+                s.close_menu();
+            });
+            std::iter::once(off).chain(tracks(TrackKind::Subtitle)).collect()
+        }
+        Menu::Speed => SPEEDS
+            .iter()
+            .map(|&speed| {
+                let name = if speed == 1.0 { "Normal".into() } else { format!("{speed}×") };
+                line(format!("speed-{speed}"), name, (w.status.speed - speed).abs() < 0.01).on_press(
+                    move |s: &mut Ui| {
+                        s.video.with(|p| p.set_speed(speed));
+                        s.close_menu();
+                    },
+                )
+            })
+            .collect(),
+    };
+    col()
+        .key("player-menu")
+        .role("menu")
+        .pin(None, None, Some(room.gutter), Some(88.0))
+        .w(280.0_f32.min(room.w - room.gutter * 2.0))
+        .max_h((room.h - 160.0).max(120.0))
+        .padding(8.0)
+        .radius(16.0)
+        .fill(Color::srgb(0x1B1D20).alpha(0.97))
+        .border(1.0, white(0.12))
+        .shadow(8.0, 32.0, Color::srgb(0).alpha(0.5))
+        .transition(Transition::opacity().combined(Transition::offset(0.0, 8.0)))
+        .scroll(rune::ScrollSpec { stick_bottom: false })
+        .children(lines)
+}
+
+fn failure(room: Room, why: &str) -> El {
+    col().pin(Some(0.0), Some(0.0), None, None).size(room.w, room.h).center().child(
+        col()
+            .w((room.w - 48.0).min(460.0))
+            .gap(12.0)
+            .child(text("This can't be played").font(font::PAGE).color(white(1.0)).wrap())
+            .child(text(why.to_owned()).font(font::BODY).color(white(0.78)).max_w(460.0).wrap())
+            .child(
+                row()
+                    .gap(10.0)
+                    .mt(8.0)
+                    .child(pill("retry", &RESTART, "Try again".into()).on_press(|s: &mut Ui, tx: &mut Tx| s.retry(tx))),
+            ),
+    )
+}

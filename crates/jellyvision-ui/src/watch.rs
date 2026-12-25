@@ -1,0 +1,383 @@
+//! What happens around a playing video: starting, reporting, skipping, going on to the next.
+
+use crate::state::Ui;
+use jellyvision_core::{Command, Item, Playback, Tick, TickKind};
+use jellyvision_player::{Media, Phase, Status, TrackKind};
+use rune::{Key, KeyEvent, MediaKey, Tx};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Seconds the controls stay after the last sign of the user.
+const CONTROLS: f64 = 3.2;
+/// Seconds between progress reports.
+const REPORT: f64 = 10.0;
+/// Seconds before the end from which the next episode is offered, when the credits aren't marked.
+const NEAR_END: f64 = 25.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Menu {
+    Audio,
+    Subtitles,
+    Speed,
+}
+
+pub(crate) struct Watching {
+    pub id: String,
+    /// Known from the page playback started on, before the server has answered.
+    pub title: String,
+    pub playback: Option<Arc<Playback>>,
+    pub status: Status,
+    /// Set while the scrub bar is held.
+    pub scrub: Option<f64>,
+    pub menu: Option<Menu>,
+    pub error: Option<String>,
+    pub controls: bool,
+    controls_until: f64,
+    reported: Option<f64>,
+    reported_pause: bool,
+    skipped_intro: bool,
+    /// The original wouldn't play, so the server is converting it.
+    pub converting: bool,
+}
+
+impl Watching {
+    fn new(id: String, title: String, clock: f64) -> Self {
+        Self {
+            id,
+            title,
+            playback: None,
+            status: Status { phase: Phase::Loading, ..Status::default() },
+            scrub: None,
+            menu: None,
+            error: None,
+            controls: true,
+            controls_until: clock + CONTROLS,
+            reported: None,
+            reported_pause: false,
+            skipped_intro: false,
+            converting: false,
+        }
+    }
+
+    pub fn duration(&self) -> f64 {
+        let known = self.playback.as_ref().and_then(|p| p.item.runtime_seconds()).unwrap_or(0.0);
+        if self.status.duration > 0.0 { self.status.duration } else { known }
+    }
+
+    pub fn time(&self) -> f64 {
+        self.scrub.unwrap_or(self.status.time)
+    }
+
+    fn segment(&self, kind: &str) -> Option<(f64, f64)> {
+        let seconds = |ticks| jellyvision_core::api::ticks_to_seconds(ticks);
+        let segments = &self.playback.as_ref()?.segments;
+        segments
+            .iter()
+            .filter(|s| s.kind == kind)
+            .map(|s| (seconds(s.start_ticks), seconds(s.end_ticks)))
+            .find(|(start, end)| self.status.time >= *start && self.status.time < end - 1.0)
+    }
+
+    /// Where skipping the intro leads, while there is one to skip.
+    pub fn intro_end(&self) -> Option<f64> {
+        self.segment("Intro").map(|(_, end)| end)
+    }
+
+    /// The next episode, once this one is as good as over.
+    pub fn up_next(&self) -> Option<&Item> {
+        let left = self.duration() - self.status.time;
+        let over = self.status.phase == Phase::Ended
+            || self.segment("Outro").is_some()
+            || self.duration() > NEAR_END * 4.0 && left < NEAR_END;
+        self.playback.as_ref()?.next.as_ref().filter(|_| over)
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        self.error.is_none() && (self.status.phase == Phase::Loading || self.status.buffering)
+    }
+}
+
+impl Ui {
+    pub(crate) fn play(&mut self, item: &Item, from_start: bool, tx: &mut Tx) {
+        self.report_stop();
+        self.watching = Some(Watching::new(item.id.clone(), crate::format::title(item).to_owned(), self.clock));
+        self.ask_to_play(item.id.clone(), from_start, false);
+        tx.set_keep_awake(true);
+        tx.blur();
+    }
+
+    fn ask_to_play(&self, item: String, from_start: bool, transcode: bool) {
+        self.engine.send(Command::Play { item, quality: self.config.quality, from_start, transcode });
+    }
+
+    pub(crate) fn play_next(&mut self, tx: &mut Tx) {
+        let next = self.watching.as_ref().and_then(|w| w.playback.as_ref()?.next.clone());
+        if let Some(next) = next {
+            self.play(&next, true, tx);
+        }
+    }
+
+    pub(crate) fn on_playable(&mut self, playback: Arc<Playback>) -> bool {
+        // Closed again, or something else was started, while the server was thinking.
+        let Some(w) = self.watching.as_mut().filter(|w| w.id == playback.item.id) else { return false };
+        // A retry carries on from where the first attempt broke off.
+        let start = if w.converting && w.status.time > 0.0 { w.status.time } else { playback.start };
+        let languages = |l: &str| l.split(',').map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
+        self.video.load(Media {
+            url: playback.url.clone(),
+            start,
+            subtitles: playback.subtitles.clone(),
+            audio_languages: languages(&self.config.audio_language),
+            subtitle_languages: languages(&self.config.subtitle_language),
+            show_subtitles: self.config.show_subtitles,
+        });
+        w.playback = Some(playback);
+        w.reported = None;
+        true
+    }
+
+    /// Takes in what the player says. Returns whether anything visible changed.
+    pub(crate) fn follow_playback(&mut self, tx: &mut Tx) -> bool {
+        let clock = self.clock;
+        let status = self.video.status();
+        let Some(w) = &mut self.watching else { return false };
+        let mut changed = false;
+        match status {
+            Err(why) if w.error.is_none() => {
+                w.error = Some(why);
+                changed = true;
+            }
+            // Until this video was handed over, the player still talks about the one before.
+            Ok(Some(status)) if w.playback.is_some() && w.status != status => {
+                w.status = status;
+                changed = true;
+            }
+            _ => {}
+        }
+
+        if w.controls {
+            let hold = w.status.paused || w.menu.is_some() || w.scrub.is_some() || w.is_waiting() || w.error.is_some();
+            if hold {
+                w.controls_until = clock + CONTROLS;
+            } else if clock >= w.controls_until {
+                w.controls = false;
+                changed = true;
+                tx.set_cursor(Some(rune::Cursor::Hidden));
+                if tx.focused().is_some() {
+                    tx.blur();
+                }
+            } else {
+                tx.wake_after(Duration::from_secs_f64(w.controls_until - clock));
+            }
+        }
+
+        match w.status.phase.clone() {
+            Phase::Playing => {
+                let (time, paused) = (w.status.time, w.status.paused);
+                if let Some(end) = w.intro_end().filter(|_| self.config.skip_intros && !w.skipped_intro) {
+                    w.skipped_intro = true;
+                    self.video.with(|p| p.seek(end, true));
+                }
+                let kind = match w.reported {
+                    None => Some(TickKind::Start),
+                    Some(at) if clock - at >= REPORT || w.reported_pause != paused => Some(TickKind::Progress),
+                    Some(_) => None,
+                };
+                if let Some(kind) = kind.filter(|_| time > 0.0 || w.reported.is_none()) {
+                    w.reported = Some(clock);
+                    w.reported_pause = paused;
+                    self.report(kind);
+                }
+            }
+            Phase::Ended if w.reported.is_some() => {
+                if self.config.autoplay_next && w.playback.as_ref().is_some_and(|p| p.next.is_some()) {
+                    self.play_next(tx);
+                } else if w.playback.as_ref().is_some_and(|p| p.next.is_none()) {
+                    self.stop_watching(tx);
+                } else {
+                    self.report_stop();
+                    self.show_controls(tx);
+                }
+                changed = true;
+            }
+            Phase::Failed(why) if w.error.is_none() => {
+                changed = true;
+                // Anything the player can't handle, the server can still turn into something simpler.
+                if w.converting {
+                    w.error = Some(why);
+                } else {
+                    w.converting = true;
+                    w.status.phase = Phase::Loading;
+                    w.playback = None;
+                    let id = w.id.clone();
+                    self.ask_to_play(id, false, true);
+                }
+            }
+            _ => {}
+        }
+        changed
+    }
+
+    fn report(&self, kind: TickKind) {
+        let Some(w) = &self.watching else { return };
+        let Some(playback) = w.playback.clone() else { return };
+        let (time, paused, muted) = (w.status.time, w.status.paused, w.status.muted);
+        self.engine.send(Command::Report(Tick { playback, kind, time, paused, muted }));
+    }
+
+    pub(crate) fn report_stop(&mut self) {
+        if self.watching.as_mut().and_then(|w| w.reported.take()).is_some() {
+            self.report(TickKind::Stop);
+        }
+    }
+
+    pub(crate) fn stop_watching(&mut self, tx: &mut Tx) {
+        if self.watching.is_none() {
+            return;
+        }
+        self.report_stop();
+        self.watching = None;
+        self.video.stop();
+        tx.set_keep_awake(false);
+        tx.set_cursor(None);
+        tx.set_full_screen(false);
+        // The volume moved in many small steps; it is only written down now.
+        self.configure(|_| {});
+        // Continue Watching and the page behind may have changed.
+        self.load_page();
+        tx.focus_when_shown("play", false);
+    }
+
+    pub(crate) fn show_controls(&mut self, tx: &mut Tx) {
+        let until = self.clock + CONTROLS;
+        let Some(w) = &mut self.watching else { return };
+        w.controls_until = until;
+        if std::mem::replace(&mut w.controls, true) {
+            tx.live_only();
+        } else {
+            tx.set_cursor(None);
+        }
+        tx.wake_after(Duration::from_secs_f64(CONTROLS));
+    }
+
+    pub(crate) fn toggle_pause(&mut self, tx: &mut Tx) {
+        let Some(w) = &self.watching else { return };
+        if w.status.phase == Phase::Ended {
+            self.video.with(|p| {
+                p.seek(0.0, true);
+                p.set_paused(false);
+            });
+        } else {
+            let paused = !w.status.paused;
+            self.video.with(|p| p.set_paused(paused));
+        }
+        self.show_controls(tx);
+    }
+
+    pub(crate) fn skip(&mut self, seconds: f64, tx: &mut Tx) {
+        let Some(w) = &self.watching else { return };
+        let to = (w.status.time + seconds).clamp(0.0, (w.duration() - 1.0).max(0.0));
+        self.video.with(|p| p.seek(to, true));
+        self.show_controls(tx);
+    }
+
+    pub(crate) fn seek(&mut self, to: f64, exact: bool) {
+        self.video.with(|p| p.seek(to, exact));
+    }
+
+    pub(crate) fn set_volume(&mut self, percent: f64, tx: &mut Tx) {
+        let percent = percent.clamp(0.0, 100.0);
+        self.video.with(|p| {
+            p.set_muted(false);
+            p.set_volume(percent);
+        });
+        self.config.volume = percent;
+        self.show_controls(tx);
+    }
+
+    pub(crate) fn toggle_mute(&mut self, tx: &mut Tx) {
+        let muted = self.watching.as_ref().is_some_and(|w| w.status.muted);
+        self.video.with(|p| p.set_muted(!muted));
+        self.show_controls(tx);
+    }
+
+    /// Picks the track after the current one; subtitles pass through "off".
+    fn cycle(&mut self, kind: TrackKind, tx: &mut Tx) {
+        let Some(w) = &self.watching else { return };
+        let tracks: Vec<_> = w.status.tracks.iter().filter(|t| t.kind == kind).collect();
+        let next = match tracks.iter().position(|t| t.selected) {
+            Some(n) if n + 1 < tracks.len() => Some(tracks[n + 1]),
+            Some(_) if kind == TrackKind::Subtitle => None,
+            _ => tracks.first().copied(),
+        };
+        let (id, name) = (next.map(|t| t.id), next.map_or("Subtitles off".into(), |t| t.label.clone()));
+        self.video.with(|p| p.select(kind, id));
+        self.say(name);
+        self.show_controls(tx);
+    }
+
+    pub(crate) fn on_player_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        let volume = self.config.volume;
+        let shown = self.watching.as_ref().is_some_and(|w| w.controls);
+        match &event.key {
+            Key::Escape | Key::BrowserBack | Key::Backspace => {
+                if let Some(w) = self.watching.as_mut().filter(|w| w.menu.is_some()) {
+                    w.menu = None;
+                } else {
+                    self.stop_watching(tx);
+                }
+            }
+            Key::Text(t) => match t.to_lowercase().as_str() {
+                " " | "k" => self.toggle_pause(tx),
+                "j" => self.skip(-10.0, tx),
+                "l" => self.skip(10.0, tx),
+                "m" => self.toggle_mute(tx),
+                "f" => tx.toggle_full_screen(),
+                "a" => self.cycle(TrackKind::Audio, tx),
+                "s" | "c" => self.cycle(TrackKind::Subtitle, tx),
+                "+" | "=" => self.set_volume(volume + 5.0, tx),
+                "-" => self.set_volume(volume - 5.0, tx),
+                "n" => self.play_next(tx),
+                "i" => {
+                    if let Some(end) = self.watching.as_ref().and_then(Watching::intro_end) {
+                        self.seek(end, true);
+                    }
+                }
+                _ => return false,
+            },
+            Key::Media(MediaKey::PlayPause | MediaKey::Play | MediaKey::Pause) => self.toggle_pause(tx),
+            Key::Media(MediaKey::Next) => self.play_next(tx),
+            Key::Media(MediaKey::FastForward) => self.skip(30.0, tx),
+            Key::Media(MediaKey::Rewind) => self.skip(-10.0, tx),
+            Key::Media(MediaKey::Stop) => self.stop_watching(tx),
+            Key::Function(11) => tx.toggle_full_screen(),
+            // With a button focused, arrows move between buttons; these are what's left over.
+            Key::Left if tx.focused().is_none() => self.skip(-10.0, tx),
+            Key::Right if tx.focused().is_none() => self.skip(10.0, tx),
+            Key::Up | Key::Down | Key::Enter if !shown || tx.focused().is_none() => {
+                self.show_controls(tx);
+                tx.focus_when_shown("player-toggle", true);
+            }
+            Key::Left | Key::Right | Key::Up | Key::Down => self.show_controls(tx),
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl Ui {
+    pub(crate) fn close_menu(&mut self) {
+        if let Some(w) = &mut self.watching {
+            w.menu = None;
+        }
+    }
+
+    pub(crate) fn retry(&mut self, tx: &mut Tx) {
+        let Some(w) = &self.watching else { return };
+        let item = w
+            .playback
+            .as_ref()
+            .map_or_else(|| Item { id: w.id.clone(), name: w.title.clone(), ..Item::default() }, |p| p.item.clone());
+        self.play(&item, false, tx);
+    }
+}

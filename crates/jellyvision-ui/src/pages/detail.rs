@@ -1,0 +1,250 @@
+use super::{back_button, scroller};
+use crate::art;
+use crate::format;
+use crate::icons::*;
+use crate::parts::{CAPTION, Room, Tile, button, choices, empty, facts, picture, round, scenery, shelf};
+use crate::state::{Page, Ui, next_episode};
+use crate::theme::font;
+use jellyvision_core::{Detail, Item, ItemKind};
+use rune::{Cursor, El, Tx, col, el, row, text};
+
+pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
+    let page = el().key(format!("detail-{id}")).pin(Some(0.0), Some(0.0), None, None).size(room.w, room.h);
+    let back = || row().pin(Some(room.left()), Some(24.0), None, None).children(back_button(s));
+    let Some(d) = s.detail.as_ref().filter(|d| d.item.id == id) else {
+        let page = page.child(back());
+        return if s.detail_failed.as_deref() == Some(id) {
+            let message = empty(
+                s,
+                "This page isn't available",
+                "It hasn't been stored on this computer, and the server can't be reached.",
+            );
+            page.child(row().pl(room.left()).pt(room.h * 0.35).child(message))
+        } else {
+            page
+        };
+    };
+    let item = &d.item;
+    let mut body = scroller(s, room, Page::Detail(id.to_owned()).key()).child(
+        col()
+            .w_full()
+            .min_h((room.h * 0.66).max(380.0))
+            .pt(92.0)
+            .pl(room.left())
+            .pr(room.gutter)
+            .pb(30.0)
+            .justify_end()
+            .child(summary(s, room, d)),
+    );
+
+    if !d.seasons.is_empty() {
+        body = body.child(seasons(s, room, d));
+    }
+    let cast: Vec<_> = item.people.iter().filter(|p| p.kind.as_deref() != Some("Writer")).take(20).collect();
+    if !cast.is_empty() {
+        body = body.child(shelf(
+            s,
+            room,
+            "people",
+            Some(("Cast and crew", None)),
+            cast.len(),
+            (118.0, 118.0 + CAPTION),
+            |_, i| format!("person:{i}").into(),
+            |s, i| {
+                let people = s.detail.iter().flat_map(|d| &d.item.people);
+                let Some(p) = people.filter(|p| p.kind.as_deref() != Some("Writer")).nth(i) else { return el() };
+                let t = &s.theme;
+                let photo = art::poster(&p.id, p.primary_image_tag.as_deref(), 118.0 * s.density.get());
+                let role = p.role.as_deref().filter(|r| !r.is_empty()).or(p.kind.as_deref()).unwrap_or_default();
+                col()
+                    .w(118.0)
+                    .gap(9.0)
+                    .items_center()
+                    .child(picture(s, photo.as_ref(), 104.0, 104.0, ItemKind::Person).clip_rounded(52.0))
+                    .child(
+                        col()
+                            .items_center()
+                            .gap(2.0)
+                            .child(text(p.name.clone()).font(font::CARD).color(t.text).max_w(118.0).truncate())
+                            .child(text(role.to_owned()).font(font::META).color(t.faint).max_w(118.0).truncate()),
+                    )
+            },
+        ));
+    }
+    if !d.similar.is_empty() {
+        let w = room.poster();
+        let h = w * 1.5;
+        let of = |s: &Ui, i: usize| s.detail.as_ref().and_then(|d| d.similar.get(i)).cloned();
+        body = body.child(
+            shelf(
+                s,
+                room,
+                "similar",
+                Some(("More like this", None)),
+                d.similar.len(),
+                (w, h + CAPTION),
+                move |s, i| format!("similar:{}", of(s, i).map(|x| x.id).unwrap_or_default()).into(),
+                move |s, i| {
+                    let Some(x) = of(s, i) else { return el() };
+                    let id = x.id.clone();
+                    Tile::poster(s, &x, w)
+                        .build(s, w, h)
+                        .on_press(move |s: &mut Ui, tx: &mut Tx| s.open(Page::Detail(id.clone()), tx))
+                },
+            )
+            .mt(18.0),
+        );
+    }
+    page.child(scenery(s, room, Some(item))).child(body.child(el().h(room.foot()))).child(back())
+}
+
+fn summary(s: &Ui, room: Room, d: &Detail) -> El {
+    let (t, item) = (&s.theme, &d.item);
+    let w = (room.content() * if room.narrow() { 1.0 } else { 0.62 }).min(760.0);
+    let mut out = col().w(w).gap(14.0);
+    if let (ItemKind::Episode | ItemKind::Season, Some(series), Some(id)) =
+        (item.kind, &item.series_name, item.series_id.clone())
+    {
+        out = out.child(
+            row()
+                .key("series")
+                .role("link")
+                .label(format!("Go to {series}"))
+                .self_start()
+                .focusable(true)
+                .radius(6.0)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut Ui, tx: &mut Tx| s.open(Page::Detail(id.clone()), tx))
+                .child(text(series.clone()).font(font::HEADING).color(t.accent)),
+        );
+    }
+    out = out.child(
+        text(item.name.clone())
+            .font(if room.w < 1000.0 { font::HERO_SMALL } else { font::HERO })
+            .color(t.text)
+            .max_w(w)
+            .wrap()
+            .max_lines(3),
+    );
+    let mut known = format::facts(item);
+    if item.kind == ItemKind::Episode {
+        // The name is already the title.
+        known.splice(..1, format::episode_number(item));
+    }
+    known.extend((!item.genres.is_empty()).then(|| item.genres.iter().take(3).cloned().collect::<Vec<_>>().join(", ")));
+    out = out.child(facts(t, known));
+    if let Some(line) = item.taglines.first() {
+        out = out.child(text(line.clone()).font(font::HEADING).color(t.text).max_w(w).wrap());
+    }
+    if let Some(overview) = item.overview.as_deref().filter(|o| !o.is_empty()) {
+        out =
+            out.child(text(overview.to_owned()).font(font::BODY).color(t.soft).max_w(w.min(640.0)).wrap().max_lines(7));
+    }
+
+    // A series plays its next episode.
+    let target = if item.kind.is_playable() { Some(item) } else { next_episode(&d.episodes) };
+    let mut buttons = row().gap(10.0).mt(6.0).flex_wrap();
+    if let Some(target) = target {
+        let number = (target.id != item.id).then(|| format::episode_number(target)).flatten();
+        let label = match (number, format::left(target)) {
+            (Some(n), Some(left)) => format!("Resume {n}  ·  {left}"),
+            (Some(n), None) => format!("Play {n}"),
+            (None, Some(left)) => format!("Resume  ·  {left}"),
+            (None, None) => "Play".into(),
+        };
+        let play = target.clone();
+        buttons = buttons.child(
+            button(s, "play", Some(&PLAY), label, true)
+                .on_press(move |s: &mut Ui, tx: &mut Tx| s.play(&play, false, tx)),
+        );
+        if target.progress() > 0.0 {
+            let again = target.clone();
+            buttons = buttons.child(
+                button(s, "restart", Some(&RESTART), "Start over", false)
+                    .on_press(move |s: &mut Ui, tx: &mut Tx| s.play(&again, true, tx)),
+            );
+        }
+    }
+    let (watched, loved): (Item, Item) = (item.clone(), item.clone());
+    let (played, favorite) = (item.user_data.played, item.user_data.is_favorite);
+    out = out.child(
+        buttons
+            .child(
+                round(s, "watched", &CHECK, if played { "Mark as unwatched" } else { "Mark as watched" }, played)
+                    .on_press(move |s: &mut Ui| s.toggle_played(&watched)),
+            )
+            .child(
+                round(
+                    s,
+                    "favorite",
+                    if favorite { &HEART_FULL } else { &HEART },
+                    if favorite { "Remove from favourites" } else { "Add to favourites" },
+                    favorite,
+                )
+                .on_press(move |s: &mut Ui| s.toggle_favorite(&loved)),
+            ),
+    );
+    let technical = format::technical(item);
+    if !technical.is_empty() {
+        out = out.child(row().gap(8.0).mt(4.0).flex_wrap().children(technical.into_iter().map(|f| {
+            row()
+                .h(26.0)
+                .px(9.0)
+                .center()
+                .radius(6.0)
+                .border(1.0, t.text.alpha(0.28))
+                .child(text(f).font(font::META).color(t.soft))
+        })));
+    }
+    out
+}
+
+fn seasons(s: &Ui, room: Room, d: &Detail) -> El {
+    let season = s.season.clone().unwrap_or_default();
+    let here: Vec<&Item> = in_season(d, &season).collect();
+    let w = room.wide().min(320.0);
+    let h = w * 9.0 / 16.0;
+    // `choices` compares its values, and an index does that more cheaply than an id.
+    let names: Vec<(usize, &str)> = d.seasons.iter().enumerate().map(|(n, x)| (n, x.name.as_str())).collect();
+    let chosen = d.seasons.iter().position(|x| x.id == season).unwrap_or(usize::MAX);
+    let of = |s: &Ui, i: usize| {
+        let d = s.detail.as_ref()?;
+        in_season(d, s.season.as_deref().unwrap_or_default()).nth(i).cloned()
+    };
+    let list = shelf(
+        s,
+        room,
+        &format!("episodes-{season}"),
+        None,
+        here.len(),
+        (w, h + CAPTION),
+        move |s, i| format!("episode:{}", of(s, i).map(|x| x.id).unwrap_or_default()).into(),
+        move |s, i| {
+            let Some(x) = of(s, i) else { return el() };
+            let id = x.id.clone();
+            let mut tile = Tile::episode(s, &x, w);
+            tile.current = s.detail.as_ref().is_some_and(|d| d.item.id == x.id);
+            tile.build(s, w, h).on_press(move |s: &mut Ui, tx: &mut Tx| {
+                // Its own page has the summary; from there it plays with one more press.
+                s.open(Page::Detail(id.clone()), tx);
+            })
+        },
+    );
+    col()
+        .mb(18.0)
+        .child(row().pl(room.left()).pr(room.gutter).child(choices(
+            s,
+            "season",
+            "Season",
+            &names,
+            chosen,
+            |s, n, _| {
+                s.season = s.detail.as_ref().and_then(|d| Some(d.seasons.get(n)?.id.clone()));
+            },
+        )))
+        .child(list)
+}
+
+fn in_season<'a>(d: &'a Detail, season: &'a str) -> impl Iterator<Item = &'a Item> {
+    d.episodes.iter().filter(move |e| e.season_id.as_deref() == Some(season))
+}
