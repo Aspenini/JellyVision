@@ -424,6 +424,12 @@ impl Ui {
         self.show_controls(tx);
     }
 
+    pub(crate) fn delay_audio(&mut self, by: f64) {
+        // Whole hundredths, or steps there and back wouldn't meet at nothing.
+        let to = ((self.config.audio_delay + by) * 100.0).round() / 100.0;
+        self.configure(|c| c.audio_delay = to.clamp(-5.0, 5.0));
+    }
+
     pub(crate) fn toggle_mute(&mut self, tx: &mut Tx) {
         let muted = self.watching.as_ref().is_some_and(|w| w.status.muted);
         self.video.with(|p| p.set_muted(!muted));

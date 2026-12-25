@@ -6,6 +6,7 @@ use jellyvision_core::{
     Account, Card, Command, Config, Detail, Engine, Event, Filter, HomeRow, ImageRef, Item, ItemKind, Network,
     Password, SignInError, Sort, api::UserData,
 };
+use jellyvision_player::{Device, Preferences};
 use rune::{Key, KeyEvent, Live, TextEdit, Tx, Waker};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -103,6 +104,8 @@ pub struct Ui {
     pub(crate) query: TextEdit,
     pub(crate) results: Option<Results>,
     pub(crate) watching: Option<Watching>,
+    /// Where sound can go, as far as the player has said.
+    pub(crate) devices: Arc<[Device]>,
     pub(crate) notice: Option<(String, f64)>,
     /// Brightness of the scenery behind a page, dimmed as the page scrolls over it.
     pub(crate) scenery: Live<f32>,
@@ -117,6 +120,7 @@ pub struct Ui {
 
 impl Ui {
     pub fn new(engine: Engine, config: Config, video: Video, waker: Waker) -> Self {
+        video.prefer(preferences(&config));
         Self {
             theme: theme(config.theme),
             art: Art::new(waker),
@@ -139,6 +143,7 @@ impl Ui {
             query: TextEdit::default(),
             results: None,
             watching: None,
+            devices: Arc::new([]),
             notice: None,
             scenery: Live::new(1.0),
             clock: 0.0,
@@ -159,6 +164,14 @@ impl Ui {
         changed |= self.art.poll(self.frame.get());
         changed |= self.follow_spotlight(tx);
         changed |= self.follow_playback(tx);
+        if self.watching.is_none()
+            && *self.page() == Page::Settings
+            && let Ok(Some(status)) = self.video.status()
+            && status.devices != self.devices
+        {
+            self.devices = status.devices;
+            changed = true;
+        }
         if let Some((_, until)) = self.notice {
             if clock >= until {
                 self.notice = None;
@@ -386,7 +399,8 @@ impl Ui {
                 self.detail_failed = None;
                 Command::Detail(id)
             }
-            Page::Search | Page::Settings => return,
+            Page::Settings => return self.video.start(),
+            Page::Search => return,
         };
         self.engine.send(command);
     }
@@ -479,6 +493,7 @@ impl Ui {
     pub(crate) fn configure(&mut self, change: impl FnOnce(&mut Config)) {
         change(&mut self.config);
         self.theme = theme(self.config.theme);
+        self.video.prefer(preferences(&self.config));
         self.engine.send(Command::SaveConfig(Box::new(self.config.clone())));
     }
 
@@ -519,6 +534,17 @@ impl Ui {
             }
             _ => false,
         }
+    }
+}
+
+fn preferences(c: &Config) -> Preferences {
+    Preferences {
+        device: c.audio_device.clone(),
+        passthrough: c.passthrough.clone(),
+        exclusive: c.exclusive_audio,
+        speakers: c.speakers,
+        even_volume: c.even_volume,
+        audio_delay: c.audio_delay,
     }
 }
 

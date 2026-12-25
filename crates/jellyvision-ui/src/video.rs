@@ -1,6 +1,6 @@
 //! The player and the surface its pictures land on.
 
-use jellyvision_player::{FrameSink, Media, MemoryFrame, MpvPlayer, Options, Player, Status};
+use jellyvision_player::{FrameSink, Media, MemoryFrame, MpvPlayer, Options, Player, Preferences, Status};
 use rune::Waker;
 use rune::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, PlaneRecycler};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,6 +22,7 @@ struct Slot {
     /// Asked for while the player was still starting.
     waiting: Option<Media>,
     volume: f64,
+    preferences: Preferences,
     size: (u32, u32),
 }
 
@@ -50,10 +51,17 @@ impl Video {
             return player.load(&media);
         }
         slot.waiting = Some(media);
-        slot.error = None;
-        if std::mem::replace(&mut slot.starting, true) {
+        drop(slot);
+        self.start();
+    }
+
+    /// Has the player ready, or about to be. What sound can come out of only it knows.
+    pub fn start(&self) {
+        let mut slot = self.slot();
+        if slot.player.is_some() || std::mem::replace(&mut slot.starting, true) {
             return;
         }
+        slot.error = None;
         drop(slot);
         let (shared, options) = (self.slot.clone(), self.options.clone());
         let sink = Arc::new(Sink { surface: self.surface.clone(), pool: Arc::default(), next: AtomicU64::new(1) });
@@ -66,6 +74,7 @@ impl Video {
             match player {
                 Ok(mut player) => {
                     player.set_volume(slot.volume);
+                    player.prefer(&slot.preferences);
                     player.set_output_size(slot.size.0, slot.size.1);
                     if let Some(media) = slot.waiting.take() {
                         player.load(&media);
@@ -91,6 +100,16 @@ impl Video {
     pub fn with(&self, f: impl FnOnce(&mut dyn Player)) {
         if let Some(player) = &mut self.slot().player {
             f(&mut **player);
+        }
+    }
+
+    pub fn prefer(&self, preferences: Preferences) {
+        let mut slot = self.slot();
+        if slot.preferences != preferences {
+            if let Some(player) = &mut slot.player {
+                player.prefer(&preferences);
+            }
+            slot.preferences = preferences;
         }
     }
 

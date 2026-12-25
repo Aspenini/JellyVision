@@ -334,6 +334,40 @@ pub(crate) fn choices<T: Copy + PartialEq + 'static>(
     )
 }
 
+/// Things that are each on or off by themselves.
+pub(crate) fn toggles(
+    s: &Ui,
+    key: &str,
+    label: &str,
+    options: &[(&'static str, &str)],
+    on: &[String],
+    toggle: fn(&mut Ui, &'static str),
+) -> El {
+    let t = &s.theme;
+    row().key(key.to_owned()).role("group").label(label.to_owned()).gap(6.0).flex_wrap().children(options.iter().map(
+        |&(value, name)| {
+            let on = on.iter().any(|o| o == value);
+            row()
+                .key(format!("{key}-{name}"))
+                .role("checkbox")
+                .checked(on)
+                .label(name.to_owned())
+                .h(38.0)
+                .px(15.0)
+                .gap(7.0)
+                .center()
+                .radius(19.0)
+                .fill(if on { t.text } else { t.text.alpha(0.08) })
+                .hover(t.text.alpha(0.08))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut Ui| toggle(s, value))
+                .children(on.then(|| icon(&CHECK, 14.0).color(t.bg)))
+                .child(text(name.to_owned()).font(font::META).color(if on { t.bg } else { t.text }))
+        },
+    ))
+}
+
 /// A row of facts with a little space between them.
 pub(crate) fn facts(t: &Theme, facts: Vec<String>) -> El {
     row()

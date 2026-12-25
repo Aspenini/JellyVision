@@ -82,6 +82,16 @@ pub struct Config {
     pub autoplay_next: bool,
     pub skip_intros: bool,
     pub volume: f64,
+    /// The player's name for a sound device. Empty for the system's choice.
+    pub audio_device: String,
+    /// Formats a receiver decodes itself, by the player's names for them.
+    pub passthrough: Vec<String>,
+    pub exclusive_audio: bool,
+    /// Speakers to mix for, `0` to ask the device.
+    pub speakers: u8,
+    pub even_volume: bool,
+    /// Seconds the sound comes after the picture, for screens and receivers that take their time.
+    pub audio_delay: f64,
     pub artwork_limit_mb: u64,
 }
 
@@ -100,6 +110,12 @@ impl Default for Config {
             autoplay_next: true,
             skip_intros: false,
             volume: 100.0,
+            audio_device: String::new(),
+            passthrough: Vec::new(),
+            exclusive_audio: false,
+            speakers: 0,
+            even_volume: false,
+            audio_delay: 0.0,
             artwork_limit_mb: 1024,
         }
     }
@@ -115,6 +131,7 @@ impl Config {
             .unwrap_or_default();
         config.scale = if config.scale.is_finite() { config.scale.clamp(0.75, 2.5) } else { 1.0 };
         config.volume = if config.volume.is_finite() { config.volume.clamp(0.0, 150.0) } else { 100.0 };
+        config.audio_delay = if config.audio_delay.is_finite() { config.audio_delay.clamp(-5.0, 5.0) } else { 0.0 };
         config.artwork_limit_mb = config.artwork_limit_mb.clamp(64, 65_536);
         if config.device_id.is_empty() {
             config.device_id = new_id();

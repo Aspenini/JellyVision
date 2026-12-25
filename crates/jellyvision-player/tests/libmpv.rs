@@ -2,7 +2,8 @@
 //! Skipped, saying so, where libmpv isn't installed.
 
 use jellyvision_player::{
-    FrameSink, Media, MemoryFrame, MpvPlayer, Options, Phase, Player, PlayerError, Status, SubtitleFile, TrackKind,
+    FrameSink, Media, MemoryFrame, MpvPlayer, Options, Phase, Player, PlayerError, Preferences, Status, SubtitleFile,
+    TrackKind,
 };
 use std::io::{BufRead, BufReader, Write};
 use std::sync::{Arc, Mutex};
@@ -131,6 +132,33 @@ fn volume_and_mute_belong_to_the_user_not_the_video() {
     let s = wait(&p, "playback", |s| s.phase == Phase::Playing);
     assert_eq!((s.volume, s.muted), (40.0, true));
     p.select(TrackKind::Subtitle, None);
+}
+
+/// Every value has to be one libmpv takes; it says nothing when one isn't, and plays on.
+#[test]
+fn sound_can_be_shaped_while_it_plays() {
+    let Some((mut p, _)) = player() else { return };
+    let prefer = Preferences {
+        device: "wasapi/{gone}".into(),
+        passthrough: ["ac3", "eac3", "dts", "dts-hd", "truehd"].map(Into::into).to_vec(),
+        exclusive: true,
+        speakers: 6,
+        even_volume: false,
+        audio_delay: -0.25,
+    };
+    p.prefer(&prefer);
+    p.load(&Media { url: "av://lavfi:sine=duration=20".into(), ..Default::default() });
+    wait(&p, "sound", |s| s.phase == Phase::Playing && s.time > 0.1 && !s.tracks.is_empty());
+    let get = |p: &MpvPlayer, name: &str| p.property(name).unwrap_or_default();
+    assert_eq!(get(&p, "audio-device"), "auto", "one that isn't there is left alone");
+    assert_eq!(get(&p, "audio-spdif"), "ac3,eac3,dts,dts-hd,truehd");
+    assert_eq!((get(&p, "audio-exclusive"), get(&p, "audio-channels")), ("yes".into(), "5.1".into()));
+    assert_eq!(get(&p, "audio-delay").trim_end_matches('0'), "-0.25");
+    p.prefer(&Preferences { even_volume: true, ..prefer });
+    let at = p.status().time;
+    wait(&p, "evened out sound", |s| s.time > at + 0.3);
+    assert!(get(&p, "af").contains("dynaudnorm") && get(&p, "audio-spdif").is_empty(), "{}", get(&p, "af"));
+    assert!(!get(&p, "audio-out-params/samplerate").is_empty(), "the filter lets sound through");
 }
 
 /// Frames delivered in video memory hold the right picture the right way up.

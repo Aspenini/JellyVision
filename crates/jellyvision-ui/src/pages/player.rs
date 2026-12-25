@@ -160,7 +160,7 @@ fn bottom(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
     if !compact {
         right = right.child(volume(s, w));
     }
-    if tracks(TrackKind::Audio) > 1 {
+    if tracks(TrackKind::Audio) > 0 {
         right = right.child(menu_button("player-audio", &AUDIO, "Audio", Menu::Audio));
     }
     if tracks(TrackKind::Subtitle) > 0 {
@@ -188,7 +188,7 @@ fn bottom(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
         .children(compact.then(clock))
         .child(scrub(w, inner))
         .child(row().w_full().justify_between().items_center().child(left).child(right))
-        .children(w.menu.map(|m| menu(w, m, room)))
+        .children(w.menu.map(|m| menu(s, w, m, room)))
 }
 
 fn jump(key: &str, face: &str, label: &str, by: f64) -> El {
@@ -308,7 +308,43 @@ fn menu_button(key: &str, glyph: &'static Icon, label: &str, which: Menu) -> El 
     })
 }
 
-fn menu(w: &Watching, which: Menu, room: Room) -> El {
+/// A line to move a time by small steps.
+fn stepper(key: &str, name: &str, seconds: f64, step: fn(&mut Ui, f64)) -> El {
+    // Rounded first, so that a trace left over from adding up steps doesn't show as "−0.00 s".
+    let shown = (seconds * 100.0).round() / 100.0;
+    let time = if shown == 0.0 { "0 s".into() } else { format!("{shown:+.2} s").replace('-', "−") };
+    let press = |side: &str, face: &str, label: String, by: f64| {
+        row()
+            .key(format!("{key}-{side}"))
+            .role("button")
+            .label(label)
+            .size(34.0, 34.0)
+            .center()
+            .radius(17.0)
+            .fill(white(0.1))
+            .hover(white(0.12))
+            .focusable(true)
+            .focus_ring(2.5, 0.0, white(0.95))
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut Ui| step(s, by))
+            .child(text(face.to_owned()).font(font::BUTTON).color(white(1.0)))
+    };
+    row()
+        .key(key.to_owned())
+        .role("group")
+        .label(format!("{name}, {time}"))
+        .h(48.0)
+        .px(14.0)
+        .mt(6.0)
+        .gap(8.0)
+        .items_center()
+        .child(text(name.to_owned()).font(font::META).color(white(0.72)).grow(1.0))
+        .child(press("less", "−", format!("{name}: earlier"), -1.0))
+        .child(row().w(58.0).justify_center().child(text(time).font(font::TIME).color(white(1.0))))
+        .child(press("more", "+", format!("{name}: later"), 1.0))
+}
+
+fn menu(s: &Ui, w: &Watching, which: Menu, room: Room) -> El {
     let line = |key: String, label: String, on: bool| {
         row()
             .key(if on { "menu-chosen".to_owned() } else { key })
@@ -338,7 +374,10 @@ fn menu(w: &Watching, which: Menu, room: Room) -> El {
         })
     };
     let lines: Vec<El> = match which {
-        Menu::Audio => tracks(TrackKind::Audio).collect(),
+        Menu::Audio => {
+            let delay = stepper("audio-delay", "Sound delay", s.config.audio_delay, |s, by| s.delay_audio(by * 0.05));
+            tracks(TrackKind::Audio).chain([delay]).collect()
+        }
         Menu::Subtitles => {
             let none = !w.choices(TrackKind::Subtitle).iter().any(|c| c.selected);
             let off = line("track-off".into(), "Off".into(), none)

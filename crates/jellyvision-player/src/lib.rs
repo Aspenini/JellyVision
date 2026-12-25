@@ -94,6 +94,41 @@ pub struct Status {
     /// The decoder in use, such as `d3d11va-copy`; empty while decoding on the CPU.
     pub decoder: String,
     pub dropped_frames: i64,
+    /// Where sound can go. Known from the start, whatever is playing.
+    pub devices: Arc<[Device]>,
+}
+
+/// Something that makes sound.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Device {
+    /// For [`Preferences::device`].
+    pub id: String,
+    pub name: String,
+}
+
+/// How everything played should sound.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Preferences {
+    /// A [`Device::id`]. Empty, or one that isn't there now, leaves it to the system.
+    pub device: String,
+    /// Formats a receiver decodes itself: `ac3`, `eac3`, `dts`, `dts-hd`, `truehd`.
+    pub passthrough: Vec<String>,
+    /// Keeps other programs off the device, and the system's mixer out of the way.
+    pub exclusive: bool,
+    /// Speakers to mix for: 2, 6 or 8. Anything else asks the device.
+    pub speakers: u8,
+    /// Brings loud and quiet passages closer together.
+    pub even_volume: bool,
+    /// Seconds the sound comes after the picture; negative for before.
+    pub audio_delay: f64,
+}
+
+impl Status {
+    /// Nothing playing, but still what belongs to the user and the computer.
+    pub(crate) fn cleared(&self) -> Self {
+        let (volume, muted, devices) = (self.volume, self.muted, self.devices.clone());
+        Self { volume, muted, devices, ..Self::default() }
+    }
 }
 
 impl Default for Status {
@@ -111,6 +146,7 @@ impl Default for Status {
             tracks: Arc::new([]),
             decoder: String::new(),
             dropped_frames: 0,
+            devices: Arc::new([]),
         }
     }
 }
@@ -127,6 +163,8 @@ pub trait Player: Send {
     fn set_volume(&mut self, percent: f64);
     fn set_muted(&mut self, muted: bool);
     fn set_speed(&mut self, speed: f64);
+    /// Counts for what is playing and for everything after it.
+    fn prefer(&mut self, preferences: &Preferences);
     /// `None` turns the kind off.
     fn select(&mut self, kind: TrackKind, track: Option<i64>);
     /// The size the video is shown at, in pixels. Frames are never drawn larger than this.

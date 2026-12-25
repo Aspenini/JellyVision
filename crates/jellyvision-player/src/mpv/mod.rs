@@ -10,8 +10,12 @@ mod gpu_windows;
 mod render;
 mod software;
 
-use crate::{FrameSink, Media, Notify, Options, Phase, Player, PlayerError, Status, SubtitleFile, Track, TrackKind};
+use crate::{
+    Device, FrameSink, Media, Notify, Options, Phase, Player, PlayerError, Preferences, Status, SubtitleFile, Track,
+    TrackKind,
+};
 use ffi::{Api, end_reason, event, format};
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -19,6 +23,8 @@ use std::thread::JoinHandle;
 
 /// How far the position moves before the UI hears of it. The scrub bar can't show less.
 const TIME_STEP: f64 = 0.25;
+/// The filter behind [`Preferences::even_volume`]: quick enough for a shout after a whisper.
+const EVEN: &str = "lavfi=[dynaudnorm=f=250:g=15:p=0.9]";
 
 pub(crate) struct Core {
     pub api: &'static Api,
@@ -80,6 +86,9 @@ pub struct MpvPlayer {
     events: Option<JoinHandle<()>>,
     renderer: Option<render::Renderer>,
     sink: Arc<dyn FrameSink>,
+    preferences: Preferences,
+    /// What libmpv was last told, by property. Telling it again can restart the sound.
+    told: HashMap<&'static str, String>,
 }
 
 impl MpvPlayer {
@@ -145,12 +154,60 @@ impl MpvPlayer {
                 .spawn(move || event_loop(&core, &shared))
                 .map_err(|e| PlayerError::Failed(e.to_string()))?
         };
-        Ok(Self { core, shared, events: Some(events), renderer: Some(renderer), sink })
+        Ok(Self {
+            core,
+            shared,
+            events: Some(events),
+            renderer: Some(renderer),
+            sink,
+            preferences: Preferences::default(),
+            told: HashMap::new(),
+        })
     }
 
     /// Whether frames stay in video memory from decoder to screen.
     pub fn on_gpu(&self) -> bool {
         self.renderer.as_ref().is_some_and(|r| r.on_gpu)
+    }
+
+    fn tell(&mut self, name: &'static str, value: String) {
+        if self.told.get(name) != Some(&value) {
+            self.core.set(name, &value);
+            self.told.insert(name, value);
+        }
+    }
+
+    fn tell_preferences(&mut self) {
+        let p = self.preferences.clone();
+        let there = lock(&self.shared.status).devices.iter().any(|d| d.id == p.device);
+        self.tell("audio-device", if there { p.device } else { "auto".into() });
+        self.tell("audio-exclusive", if p.exclusive { "yes" } else { "no" }.into());
+        // Sound that leaves undecoded can't be worked on, so evening it out goes first.
+        self.tell("audio-spdif", if p.even_volume { String::new() } else { p.passthrough.join(",") });
+        let speakers = match p.speakers {
+            2 => "stereo",
+            6 => "5.1",
+            8 => "7.1",
+            _ => "auto-safe",
+        };
+        self.tell("audio-channels", speakers.into());
+        self.tell("af", if p.even_volume { EVEN.into() } else { String::new() });
+        self.tell("audio-delay", format!("{:.3}", p.audio_delay));
+    }
+
+    /// What libmpv itself says about one of its properties. Waits for it, so not for the UI.
+    pub fn property(&self, name: &str) -> Option<String> {
+        let name = CString::new(name).ok()?;
+        // SAFETY: a C string that outlives the call; the answer is null or one to free with libmpv.
+        unsafe {
+            let raw = (self.core.api.get)(self.core.mpv, name.as_ptr());
+            if raw.is_null() {
+                return None;
+            }
+            let value = CStr::from_ptr(raw).to_string_lossy().into_owned();
+            (self.core.api.free)(raw.cast());
+            Some(value)
+        }
     }
 
     fn change(&self, f: impl FnOnce(&mut Status)) {
@@ -176,11 +233,11 @@ impl Player for MpvPlayer {
     fn load(&mut self, media: &Media) {
         *lock(&self.shared.subtitles) = media.subtitles.clone();
         self.change(|s| {
-            // The volume is the user's, not the video's.
             // It starts where it was told to, so that is where it is while the network answers.
-            let (time, volume, muted) = (media.start.max(0.0), s.volume, s.muted);
-            *s = Status { phase: Phase::Loading, time, volume, muted, ..Status::default() };
+            *s = Status { phase: Phase::Loading, time: media.start.max(0.0), ..s.cleared() };
         });
+        // The chosen device may have been plugged in since.
+        self.tell_preferences();
         let core = &self.core;
         core.set("start", &format!("{:.3}", media.start.max(0.0)));
         core.set("alang", &media.audio_languages.join(","));
@@ -195,7 +252,7 @@ impl Player for MpvPlayer {
     fn stop(&mut self) {
         self.core.command(&["stop"]);
         self.sink.clear();
-        self.change(|s| *s = Status { volume: s.volume, muted: s.muted, ..Status::default() });
+        self.change(|s| *s = s.cleared());
     }
 
     fn set_paused(&mut self, paused: bool) {
@@ -228,6 +285,11 @@ impl Player for MpvPlayer {
 
     fn set_speed(&mut self, speed: f64) {
         self.core.set("speed", &format!("{:.2}", speed.clamp(0.25, 4.0)));
+    }
+
+    fn prefer(&mut self, preferences: &Preferences) {
+        self.preferences = preferences.clone();
+        self.tell_preferences();
     }
 
     fn select(&mut self, kind: TrackKind, track: Option<i64>) {
@@ -263,6 +325,7 @@ const OBSERVED: &[(&str, c_int)] = &[
     ("track-list", format::STRING),
     ("hwdec-current", format::STRING),
     ("frame-drop-count", format::INT64),
+    ("audio-device-list", format::STRING),
 ];
 
 enum Value<'a> {
@@ -370,6 +433,7 @@ fn apply(s: &mut Status, name: &str, value: Option<Value<'_>>) -> bool {
         ("hwdec-current", Some(Value::Text(v))) => {
             replace(&mut s.decoder, if v == "no" { String::new() } else { v.to_owned() })
         }
+        ("audio-device-list", Some(Value::Text(v))) => replace(&mut s.devices, devices(v)),
         ("track-list", Some(Value::Text(v))) => replace(&mut s.tracks, tracks(v)),
         _ => false,
     }
@@ -379,6 +443,21 @@ fn replace<T: PartialEq>(slot: &mut T, value: T) -> bool {
     let changed = *slot != value;
     *slot = value;
     changed
+}
+
+/// The real devices. The list also names whole sound systems, which are no use to pick from.
+fn devices(json: &str) -> Arc<[Device]> {
+    #[derive(serde::Deserialize)]
+    struct Raw {
+        name: String,
+        #[serde(default)]
+        description: String,
+    }
+    let raw: Vec<Raw> = serde_json::from_str(json).unwrap_or_default();
+    raw.into_iter()
+        .filter(|d| d.name.contains('/'))
+        .map(|d| Device { name: if d.description.is_empty() { d.name.clone() } else { d.description }, id: d.name })
+        .collect()
 }
 
 fn tracks(json: &str) -> Arc<[Track]> {
@@ -445,6 +524,16 @@ mod tests {
             r#"[{"id":3,"type":"sub","title":"English - SRT","lang":"eng","codec":"subrip","external-filename":"u"}]"#;
         let file = &tracks(file)[0];
         assert_eq!((&*file.label, file.file.as_deref()), ("English - SRT", Some("u")));
+    }
+
+    #[test]
+    fn only_real_devices_are_offered() {
+        let list = devices(
+            r#"[{"name":"auto","description":"Autoselect device"},{"name":"wasapi/{1}","description":"Speakers"},
+                {"name":"openal","description":"Default"},{"name":"alsa/hw0","description":""}]"#,
+        );
+        let list: Vec<_> = list.iter().map(|d| (&*d.id, &*d.name)).collect();
+        assert_eq!(list, [("wasapi/{1}", "Speakers"), ("alsa/hw0", "alsa/hw0")]);
     }
 
     #[test]

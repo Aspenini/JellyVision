@@ -4,7 +4,7 @@
 use crate::state::{Page, Stage, Ui};
 use crate::video::Video;
 use jellyvision_core::{Account, Config, Dirs, Engine, SecretStore};
-use jellyvision_player::{Media, Phase, Player, Status, Track, TrackKind};
+use jellyvision_player::{Device, Media, Phase, Player, Preferences, Status, Track, TrackKind};
 use jellyvision_testserver::{Server, TOKEN};
 use rune::{Env, Key, KeyEvent, Runtime};
 use std::sync::{Arc, Mutex};
@@ -101,6 +101,9 @@ impl Player for Fake {
             s.tracks = tracks.into();
         });
     }
+    fn prefer(&mut self, p: &Preferences) {
+        self.did(format!("prefer {p:?}"));
+    }
     fn set_output_size(&mut self, _: u32, _: u32) {}
     fn status(&self) -> Status {
         self.0.lock().unwrap().1.clone()
@@ -186,6 +189,20 @@ impl Test {
         self.rt.pointer_down(x, y);
         self.rt.pointer_up(x, y);
         self.pass(0.1);
+    }
+
+    /// Scrolls the page until `key` is well on screen.
+    fn show(&mut self, key: &str) {
+        for _ in 0..40 {
+            match self.rect(key) {
+                Some([_, y, _, h]) if y < 80.0 => self.rt.wheel(640.0, 400.0, 200.0 + h),
+                Some([_, y, _, h]) if y + h > 720.0 => self.rt.wheel(640.0, 400.0, -200.0),
+                Some(_) => return,
+                None => self.rt.wheel(640.0, 400.0, -200.0),
+            }
+            self.pass(0.4);
+        }
+        panic!("{key} can't be scrolled to");
     }
 
     fn press(&mut self, key: Key) {
@@ -473,6 +490,42 @@ fn a_collection_and_a_person_lead_to_their_titles() {
     t.click("result:person1");
     t.until("their films", |t| t.says("Films and series") && t.has("title:movie00000"));
     assert!(!t.has("watched") && t.has("favorite"), "a person can't be watched");
+}
+
+#[test]
+fn sound_settings_reach_the_player_and_stay() {
+    let mut t = Test::home();
+    let device = |id: &str, name: &str| Device { id: id.into(), name: name.into() };
+    t.player.set(|s| s.devices = [device("wasapi/{1}", "Speakers"), device("wasapi/{2}", "Living room")].into());
+    t.click("rail-page-settings");
+    t.until("the devices", |t| t.says("Living room"));
+    t.rt.state.configure(|c| c.passthrough = vec!["dts".into()]);
+    for (key, sent) in [
+        ("device-Living room", r#"device: "wasapi/{2}""#),
+        ("speakers-5.1", "speakers: 6"),
+        ("passthrough-Dolby Digital", r#"["dts", "ac3"]"#),
+        ("passthrough-DTS", r#"["ac3"]"#),
+    ] {
+        t.show(key);
+        t.click(key);
+        assert!(t.player.last().contains(sent), "{key}: {}", t.player.last());
+    }
+    // Unplugged, it is still the one to go back to.
+    t.player.set(|s| s.devices = [device("wasapi/{1}", "Speakers")].into());
+    t.until("word of it", |t| t.says("Not connected"));
+    assert_eq!(t.rt.state.config.audio_device, "wasapi/{2}");
+
+    t.rt.wheel(640.0, 400.0, 9000.0);
+    t.click("rail-page-home");
+    t.until("home", |t| t.has("play"));
+    t.play_next_up();
+    t.click("player-audio");
+    t.click("audio-delay-more");
+    t.click("audio-delay-more");
+    assert!(t.player.last().contains("audio_delay: 0.1") && t.says("+0.10 s"), "{}", t.player.last());
+    t.click("audio-delay-less");
+    t.click("audio-delay-less");
+    assert!(t.player.last().contains("audio_delay: 0.0") && t.says("0 s"));
 }
 
 #[test]

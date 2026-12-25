@@ -103,6 +103,8 @@ api! {
     terminate = b"mpv_terminate_destroy\0": fn(*mut Handle);
     set_option = b"mpv_set_option_string\0": fn(*mut Handle, *const c_char, *const c_char) -> c_int;
     command = b"mpv_command_async\0": fn(*mut Handle, u64, *const *const c_char) -> c_int;
+    get = b"mpv_get_property_string\0": fn(*mut Handle, *const c_char) -> *mut c_char;
+    free = b"mpv_free\0": fn(*mut c_void);
     observe = b"mpv_observe_property\0": fn(*mut Handle, u64, *const c_char, c_int) -> c_int;
     wait_event = b"mpv_wait_event\0": fn(*mut Handle, f64) -> *mut Event;
     wakeup = b"mpv_wakeup\0": fn(*mut Handle);

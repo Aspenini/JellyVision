@@ -1,5 +1,5 @@
 use super::scroller;
-use crate::parts::{Room, button, choices};
+use crate::parts::{Room, button, choices, toggles};
 use crate::state::{Page, Ui};
 use crate::theme::{THEMES, font};
 use jellyvision_core::{Command, Quality};
@@ -25,19 +25,31 @@ const LANGUAGES: [(&str, &str); 9] = [
     ("ko,kor", "Korean"),
     ("sv,swe", "Swedish"),
 ];
+/// The player's name for a format, and the one on the receiver's box.
+const PASSTHROUGH: [(&str, &str); 5] = [
+    ("ac3", "Dolby Digital"),
+    ("eac3", "Dolby Digital Plus"),
+    ("truehd", "Dolby TrueHD"),
+    ("dts", "DTS"),
+    ("dts-hd", "DTS-HD"),
+];
+const SPEAKERS: [(u8, &str); 4] = [(0, "Automatic"), (2, "Stereo"), (6, "5.1"), (8, "7.1")];
 const ON_OFF: [(bool, &str); 2] = [(true, "On"), (false, "Off")];
 const CACHES: [(u64, &str); 4] = [(256, "256 MB"), (1024, "1 GB"), (4096, "4 GB"), (16_384, "16 GB")];
 
 pub(super) fn view(s: &Ui, room: Room) -> El {
     let (t, c) = (&s.theme, &s.config);
     let line = |title: &str, detail: &str, control: El| {
+        let below = room.w < 980.0;
         let words = col()
             .gap(3.0)
-            .w(if room.w < 980.0 { room.content() } else { 330.0 })
+            .w(if below { room.content() } else { 330.0 })
             .child(text(title.to_owned()).font(font::CARD).color(t.text).wrap())
             .children((!detail.is_empty()).then(|| text(detail.to_owned()).font(font::META).color(t.faint).wrap()));
-        let line = if room.w < 980.0 { col().gap(12.0) } else { row().gap(32.0).items_center() };
-        line.py(15.0).child(words).child(control)
+        let line = if below { col().gap(12.0) } else { row().gap(32.0).items_center() };
+        // Chips only wrap once they know where to stop.
+        let rest = if below { room.content() } else { room.content() - 362.0 };
+        line.py(15.0).child(words).child(control.max_w(rest))
     };
     let heading = |title: &str| text(title.to_owned()).font(font::HEADING).color(t.text).mt(26.0).mb(4.0);
     let on_off = |key: &str, name: &str, on: bool, set: fn(&mut jellyvision_core::Config, bool)| {
@@ -95,6 +107,37 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
             "Where the server has marked them. Off shows a button instead.",
             on_off("intros", "Skip intros", c.skip_intros, |c, on| c.skip_intros = on),
         ))
+        .child(heading("Sound"))
+        .child(line("Sound device", "", devices(s)))
+        .child(line(
+            "Speakers",
+            "Automatic goes by what the device says it has.",
+            choices(s, "speakers", "Speakers", &SPEAKERS, c.speakers, |s, v, _| s.configure(|c| c.speakers = v)),
+        ))
+        .child(line(
+            "Pass through to a receiver",
+            "Sends these formats on as they are. Only turn on what your receiver or soundbar can decode: \
+             the others would be silent or noise. The volume is then set on the receiver.",
+            toggles(s, "passthrough", "Pass through to a receiver", &PASSTHROUGH, &c.passthrough, |s, codec| {
+                s.configure(|c| {
+                    if !c.passthrough.iter().any(|p| p == codec) {
+                        c.passthrough.push(codec.into());
+                    } else {
+                        c.passthrough.retain(|p| p != codec);
+                    }
+                })
+            }),
+        ))
+        .child(line(
+            "Even out loud and quiet",
+            "For late evenings. Sound is not passed through while this is on.",
+            on_off("even", "Even out loud and quiet", c.even_volume, |c, on| c.even_volume = on),
+        ))
+        .child(line(
+            "Take over the sound device",
+            "Other programs are silent while something plays.",
+            on_off("exclusive", "Take over the sound device", c.exclusive_audio, |c, on| c.exclusive_audio = on),
+        ))
         .child(heading("Storage"))
         .child(line(
             "Pictures kept on this computer",
@@ -113,6 +156,25 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
     let version = concat!("JellyVision ", env!("CARGO_PKG_VERSION"));
     body = body.child(text(version).font(font::META).color(t.faint).mt(30.0));
     scroller(s, room, Page::Settings.key()).child(body).child(el().h(room.foot()))
+}
+
+/// The first is the system's choice. A chosen device that isn't there now stays chosen.
+fn devices(s: &Ui) -> El {
+    let chosen = &s.config.audio_device;
+    let mut names = vec![(0, "Automatic")];
+    names.extend(s.devices.iter().enumerate().map(|(n, d)| (n + 1, d.name.as_str())));
+    let mut now = s.devices.iter().position(|d| d.id == *chosen).map_or(usize::MAX, |n| n + 1);
+    if chosen.is_empty() {
+        now = 0;
+    } else if now == usize::MAX {
+        names.push((now, "Not connected"));
+    }
+    choices(s, "device", "Sound device", &names, now, |s, n, _| {
+        let id = n.checked_sub(1).map(|n| s.devices.get(n).map(|d| d.id.clone()));
+        if let Some(id) = id.unwrap_or(Some(String::new())) {
+            s.configure(|c| c.audio_device = id);
+        }
+    })
 }
 
 fn languages(s: &Ui, key: &str, name: &str, chosen: &str, set: fn(&mut jellyvision_core::Config, String)) -> El {
