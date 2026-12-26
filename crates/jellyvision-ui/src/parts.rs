@@ -6,8 +6,27 @@ use crate::icons::*;
 use crate::state::{Page, Ui};
 use crate::theme::{Theme, font};
 use jellyvision_core::{Card, ImageRef, Item, ItemKind};
-use rune::{Cursor, El, Icon, SurfaceFit, Transition, Tx, col, el, icon, row, text};
+use rune::{Cursor, El, Icon, Key, PointerButton, SurfaceFit, Transition, Tx, col, el, icon, row, text};
 use std::borrow::Cow;
+
+/// The buttons on a mouse's side turn pages, as in a browser.
+pub(crate) fn side_turns(_: &mut Ui, button: PointerButton, tx: &mut Tx) -> bool {
+    let key = match button {
+        PointerButton::Back => Key::BrowserBack,
+        PointerButton::Forward => Key::BrowserForward,
+        _ => return false,
+    };
+    tx.send_key(key.into());
+    true
+}
+
+/// In a dialog, back only leads out of the dialog.
+pub(crate) fn side_closes(_: &mut Ui, button: PointerButton, tx: &mut Tx) -> bool {
+    if button == PointerButton::Back {
+        tx.send_key(Key::Escape.into());
+    }
+    matches!(button, PointerButton::Back | PointerButton::Forward)
+}
 
 pub(crate) const RADIUS: f32 = 10.0;
 pub(crate) const GAP: f32 = 18.0;
@@ -238,6 +257,41 @@ pub(crate) fn progress_bar(progress: f32, w: f32) -> El {
         .child(el().size((w * progress).max(4.0), 4.0).radius(2.0).fill(white))
 }
 
+/// For a mouse without a sideways wheel: a windowful back and on along a shelf. Keys and
+/// controllers move from card to card, so to them these aren't there.
+pub(crate) fn arrows(s: &Ui, room: Room, key: &str, count: usize, w: f32) -> Option<El> {
+    let t = &s.theme;
+    let long = count as f32 * (w + GAP) - GAP > room.w - room.left() - room.gutter;
+    // Whole cards, and one of those already seen to keep one's place by.
+    let step = (((room.content() / (w + GAP)).floor() - 1.0).max(1.0)) * (w + GAP);
+    let arrow = |name: &str, glyph, label: &str, by: f32| {
+        let row_key = format!("scroll-{key}");
+        row()
+            .key(format!("{name}-{key}"))
+            .label(label.to_owned())
+            .size(32.0, 32.0)
+            .center()
+            .radius(16.0)
+            .hover(t.text.alpha(0.12))
+            .press_scale(0.92)
+            .cursor(Cursor::Pointer)
+            .on_press(move |_: &mut Ui, tx: &mut Tx| {
+                let key = row_key.clone();
+                tx.read_scroll_offset(row_key.clone(), move |_: &mut Ui, at, tx| {
+                    if let Some(at) = at {
+                        tx.scroll_to(key, (at.offset[0] + by).clamp(0.0, at.max[0]), 0.0);
+                    }
+                });
+            })
+            .focusable(false)
+            .a11y_hidden()
+            .child(icon(glyph, 20.0).color(t.soft))
+    };
+    long.then(|| {
+        row().gap(2.0).child(arrow("shelf-back", &LEFT, "Back", -step)).child(arrow("shelf-on", &RIGHT, "On", step))
+    })
+}
+
 /// A titled, sideways-scrolling row of cards. Only the ones near the screen exist.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shelf(
@@ -265,7 +319,17 @@ pub(crate) fn shelf(
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut Ui, tx: &mut Tx| s.go(page.clone(), tx));
         }
-        out = out.child(row().pl(room.left()).child(heading));
+        out = out.child(
+            row()
+                .w_full()
+                .h(32.0)
+                .pl(room.left())
+                .pr(room.gutter)
+                .justify_between()
+                .items_center()
+                .child(heading)
+                .children(arrows(s, room, key, count, w)),
+        );
     }
     out.child(
         row().key(format!("scroll-{key}")).w_full().scroll_x().scroll_margin(room.left()).child(

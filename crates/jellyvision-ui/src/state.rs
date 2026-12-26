@@ -1,3 +1,4 @@
+use crate::acts::Acting;
 use crate::art::{self, Art};
 use crate::desk::Cover;
 use crate::pages::add_to::Adding;
@@ -6,6 +7,7 @@ use crate::queue::Queue;
 use crate::remote::Casting;
 use crate::theme::{Theme, theme};
 use crate::together::{Meeting, Party};
+use crate::typing::Typing;
 use crate::video::Video;
 use crate::watch::Watching;
 use jellyvision_core::{
@@ -100,6 +102,8 @@ pub struct Ui {
     pub(crate) account: Option<Account>,
     /// Never empty; the last one is showing. With each, what had focus when it was left.
     pages: Vec<(Page, Option<String>)>,
+    /// Pages left by going back, the last one first in line to return to.
+    ahead: Vec<(Page, Option<String>)>,
     pub(crate) scrolls: Rc<RefCell<HashMap<String, f32>>>,
     pub(crate) network: Network,
     pub(crate) libraries: Arc<[Item]>,
@@ -138,6 +142,12 @@ pub struct Ui {
     /// The open "Add to a playlist" dialog.
     pub(crate) adding: Option<Adding>,
     pub(crate) casting: Option<Casting>,
+    /// The open menu of a title.
+    pub(crate) acting: Option<Acting>,
+    /// The keyboard on screen, for a controller.
+    pub(crate) typing: Option<Typing>,
+    /// The list of keys and buttons is open.
+    pub(crate) helping: bool,
     pub(crate) meeting: Option<Meeting>,
     /// When the dialog was last open, until its closing is dealt with.
     pub(crate) met: Option<f64>,
@@ -169,6 +179,7 @@ impl Ui {
             sign_in: SignIn::default(),
             account: None,
             pages: vec![(Page::Home, None)],
+            ahead: Vec::new(),
             scrolls: Rc::default(),
             network: Network::Online,
             libraries: Arc::new([]),
@@ -195,6 +206,9 @@ impl Ui {
             devices: Arc::new([]),
             adding: None,
             casting: None,
+            acting: None,
+            typing: None,
+            helping: false,
             meeting: None,
             met: None,
             party: None,
@@ -269,6 +283,8 @@ impl Ui {
                 self.account = Some(account);
                 self.stage = Stage::Browsing;
                 self.pages = vec![(Page::Home, None)];
+                self.ahead.clear();
+                self.typing = None;
                 self.engine.send(Command::Home);
                 tx.focus_when_shown("play", false);
             }
@@ -290,6 +306,8 @@ impl Ui {
                 self.live = LiveTv::default();
                 self.adding = None;
                 self.casting = None;
+                self.acting = None;
+                self.typing = None;
                 self.meeting = None;
                 self.detail = None;
                 self.results = None;
@@ -468,6 +486,7 @@ impl Ui {
         }
         let focused = tx.focused().map(str::to_owned);
         self.pages.last_mut().expect("there is always a page").1 = focused;
+        self.ahead.clear();
         self.scrolls.borrow_mut().remove(&page.key());
         // With a remote, the new page needs a place to start from.
         let start = match &page {
@@ -488,6 +507,7 @@ impl Ui {
             tx.scroll_to_y(page.key(), 0.0);
             return;
         }
+        self.ahead.clear();
         self.pages.truncate(1);
         if page == Page::Home {
             self.arrive(tx);
@@ -500,12 +520,33 @@ impl Ui {
         if self.pages.len() < 2 {
             return false;
         }
-        self.pages.pop();
+        let focused = tx.focused().map(str::to_owned);
+        self.ahead.extend(self.pages.pop().map(|p| (p.0, focused)));
         self.arrive(tx);
+        self.refocus(tx);
+        true
+    }
+
+    /// To the page that was last left by going back.
+    pub(crate) fn forward(&mut self, tx: &mut Tx) -> bool {
+        let Some(page) = self.ahead.pop() else { return false };
+        self.pages.last_mut().expect("there is always a page").1 = tx.focused().map(str::to_owned);
+        self.pages.push(page);
+        self.arrive(tx);
+        self.refocus(tx);
+        true
+    }
+
+    /// Puts the focus back where it was when the page was left.
+    fn refocus(&self, tx: &mut Tx) {
         if let Some(key) = self.pages.last().and_then(|p| p.1.clone()) {
             tx.focus_when_shown(key, tx.focus_visible());
         }
-        true
+    }
+
+    /// Whether `page` is the one the rail led to on the way here.
+    pub(crate) fn is_under(&self, page: &Page) -> bool {
+        self.pages.get(1).unwrap_or(&self.pages[0]).0 == *page
     }
 
     fn arrive(&mut self, tx: &mut Tx) {
@@ -645,24 +686,61 @@ impl Ui {
         self.engine.flush()
     }
 
-    /// A key from a game controller, which every program hears, not only the one in front.
-    pub fn on_controller(&mut self, key: Key, tx: &mut Tx) {
-        if self.in_front.get() {
-            tx.send_key(KeyEvent { key, mods: Default::default() });
+    // ---- Dialogs ----
+
+    /// Something is open above the page or the player, and the keys are for that.
+    pub(crate) fn has_dialog(&self) -> bool {
+        self.typing.is_some()
+            || self.helping
+            || self.acting.is_some()
+            || self.adding.is_some()
+            || self.casting.is_some()
+            || self.meeting.is_some()
+            || self.live.showing.is_some()
+    }
+
+    fn on_dialog_key(&mut self, key: &Key, tx: &mut Tx) -> bool {
+        match key {
+            Key::Function(1) if self.helping => self.helping = false,
+            Key::Function(11) => tx.toggle_full_screen(),
+            // Who has both a controller and a keyboard may use the keyboard.
+            Key::Backspace if self.typing.is_some() => self.type_key(key.clone()),
+            Key::Backspace if tx.text_focused() => return false,
+            Key::BrowserBack | Key::Backspace => tx.send_key(Key::Escape.into()),
+            _ => return false,
         }
+        true
     }
 
     // ---- Keys no control wanted ----
 
     pub(crate) fn on_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.has_dialog() && !matches!(event.key, Key::Media(_)) {
+            return self.on_dialog_key(&event.key, tx);
+        }
+        let asks = matches!(&event.key, Key::Text(t) if t == "?") && !tx.text_focused();
+        if asks || event.key == Key::Function(1) {
+            self.toggle_help(tx);
+            return true;
+        }
         if self.player_in_front() {
-            if self.meeting.is_some() && !matches!(event.key, Key::Media(_)) {
-                // The dialog is above the player, and the keys are for it.
-                return false;
-            }
             return self.on_player_key(event, tx);
         }
+        let browsing = self.stage == Stage::Browsing;
         match &event.key {
+            Key::Left if event.mods.alt => browsing && self.back(tx),
+            Key::Right if event.mods.alt => browsing && self.forward(tx),
+            Key::BrowserForward => browsing && self.forward(tx),
+            Key::Function(5) if browsing => {
+                self.engine.send(Command::Refresh);
+                self.load_page();
+                self.say("Asking the server for what is new.".into());
+                true
+            }
+            Key::Command(',') if browsing => {
+                self.go(Page::Settings, tx);
+                true
+            }
             // Music goes on below the pages, and these are the keys that still mean it.
             Key::Media(_) if self.watching.is_some() => self.on_player_key(event, tx),
             Key::Text(t) if t == " " && !tx.text_focused() && self.watching.is_some() => {

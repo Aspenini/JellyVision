@@ -3,6 +3,7 @@ use crate::icons::{CAST, TOGETHER};
 use crate::parts::{Room, button, choices, toggles};
 use crate::state::{Page, Ui};
 use crate::theme::{THEMES, font};
+use crate::typing::{Field, opener, ways_out};
 use jellyvision_core::{Command, Quality};
 use rune::{Align, El, TextEdit, TextStyle, Tx, col, el, row, text, text_input};
 
@@ -209,6 +210,11 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
             button(s, "together-open", Some(&TOGETHER), "Groups", false).on_press(|s: &mut Ui, tx: &mut Tx| s.meet(tx)),
         ));
     }
+    body = body.child(heading("Getting around")).child(line(
+        "Keyboard, controller and mouse",
+        "Everything can be done with any one of them.",
+        button(s, "help-open", None, "Keys and buttons", false).on_press(Ui::toggle_help),
+    ));
     if let Some(a) = &s.account {
         body = body.child(heading("Account")).child(line(
             &format!("{} on {}", a.user_name, a.server_name),
@@ -216,6 +222,11 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
             button(s, "sign-out", None, "Sign out", false).on_press(|s: &mut Ui| s.engine.send(Command::SignOut)),
         ));
     }
+    body = body.child(
+        row()
+            .mt(26.0)
+            .child(button(s, "quit", None, "Quit JellyVision", false).on_press(|_: &mut Ui, tx: &mut Tx| tx.quit())),
+    );
     let version = concat!("JellyVision ", env!("CARGO_PKG_VERSION"));
     body = body.child(text(version).font(font::META).color(t.faint).mt(30.0));
     scroller(s, room, Page::Settings.key()).child(body).child(el().h(room.foot()))
@@ -257,21 +268,30 @@ pub(super) fn field(
     submit: fn(&mut Ui, &mut Tx),
 ) -> El {
     let t = &s.theme;
-    col().gap(7.0).child(text(label.to_owned()).font(font::META).color(t.soft)).child(
-        text_input(value, TextStyle::new(16.0, 460.0))
-            .key(key.to_owned())
-            .label(label.to_owned())
-            .single_line()
-            .w_full()
-            .h(50.0)
-            .px(15.0)
-            .align_y(Align::Center)
-            .radius(12.0)
-            .fill(t.text.alpha(0.07))
-            .border(1.0, t.line)
-            .color(t.text)
-            .placeholder(hint.to_owned(), t.faint)
-            .on_edit(edit)
-            .on_submit(submit),
-    )
+    let input = text_input(value, TextStyle::new(16.0, 460.0));
+    let known = Field::of(key);
+    let input = match known {
+        Some(field) => ways_out(input, field),
+        None => input,
+    };
+    let input = input
+        .key(key.to_owned())
+        .label(label.to_owned())
+        .single_line()
+        .grow(1.0)
+        .min_w(0.0)
+        .h(50.0)
+        .px(15.0)
+        .align_y(Align::Center)
+        .radius(12.0)
+        .fill(t.text.alpha(0.07))
+        .border(1.0, t.line)
+        .color(t.text)
+        .placeholder(hint.to_owned(), t.faint)
+        .on_edit(edit)
+        .on_submit(submit);
+    col()
+        .gap(7.0)
+        .child(text(label.to_owned()).font(font::META).color(t.soft))
+        .child(row().w_full().gap(8.0).items_center().child(input).children(known.map(|field| opener(s, key, field))))
 }

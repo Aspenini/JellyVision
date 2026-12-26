@@ -1,6 +1,7 @@
 //! The whole interface, driven like a user would, against the made-up server and a player that
 //! only remembers what it was told.
 
+use crate::pad::Pad;
 use crate::state::{Page, Stage, Ui};
 use crate::video::Video;
 use jellyvision_core::{Account, Config, Dirs, Engine, SecretStore};
@@ -8,7 +9,7 @@ use jellyvision_player::{
     Controls, Device, Media, Now, Phase, Player, Preferences, Press, Screen, Status, Track, TrackKind,
 };
 use jellyvision_testserver::{Server, TOKEN};
-use rune::{Env, Key, KeyEvent, Runtime};
+use rune::{Env, Key, KeyEvent, Mods, PointerButton, Runtime};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -184,7 +185,9 @@ impl Test {
             let engine = Engine::start(config.clone(), dirs, Arc::new(Known), "Test".into(), move || wake()).unwrap();
             Ui::new(engine, config, Video::with_player(waker.clone(), fake, screen, fake_controls), waker)
         });
-        let rt = app.headless_runtime((1280.0, 800.0), Env::new(true, 1.0));
+        let mut rt = app.headless_runtime((1280.0, 800.0), Env::new(true, 1.0));
+        // Controllers are only heard in front.
+        rt.window_focus(true);
         Self { rt, player, controls, screen: fake_screen, server, _dir: dir }
     }
 
@@ -254,6 +257,49 @@ impl Test {
     fn press(&mut self, key: Key) {
         self.rt.key(KeyEvent { key, mods: Default::default() });
         self.pass(0.05);
+    }
+
+    fn pad(&mut self, pad: Pad) {
+        self.rt.update(|ui, tx| ui.on_pad(pad, false, tx));
+        self.pass(0.1);
+    }
+
+    /// Moves about on the keyboard on screen until `key` has the focus, and presses it.
+    fn type_on_screen(&mut self, key: &str) {
+        for _ in 0..30 {
+            let now = self.focus();
+            if now == key {
+                return self.pad(Pad::South);
+            }
+            let [x, y, w, _] = self.rect(&now).unwrap_or_else(|| panic!("{now} has the focus"));
+            let [to_x, to_y, to_w, _] = self.rect(key).unwrap_or_else(|| panic!("no {key} on screen"));
+            self.pad(match (to_y - y, to_x + to_w / 2.0 - x - w / 2.0) {
+                (down, _) if down > 5.0 => Pad::Down,
+                (down, _) if down < -5.0 => Pad::Up,
+                (_, on) if on > 0.0 => Pad::Right,
+                _ => Pad::Left,
+            });
+        }
+        panic!("{key} can't be reached; stuck at {}", self.focus());
+    }
+
+    fn point(&self, key: &str) -> (f32, f32) {
+        let [x, y, w, h] = self.rect(key).unwrap_or_else(|| panic!("no {key} on screen"));
+        (x + w / 2.0, y + h / 2.0)
+    }
+
+    fn right_click(&mut self, key: &str) {
+        let (x, y) = self.point(key);
+        self.rt.pointer_move(x, y);
+        self.rt.secondary_down(x, y);
+        self.rt.secondary_up(x, y);
+        self.pass(0.1);
+    }
+
+    fn side_button(&mut self, button: PointerButton) {
+        self.rt.button_down(640.0, 400.0, button);
+        self.rt.button_up(640.0, 400.0, button);
+        self.pass(0.1);
     }
 
     fn type_text(&mut self, text: &str) {
@@ -1111,4 +1157,270 @@ fn an_idle_page_asks_for_no_more_frames() {
         t.pass(0.1);
         assert!(start.elapsed() < Duration::from_secs(5), "home keeps waking up: {:?}", t.rt.next_wake());
     }
+}
+
+#[test]
+fn a_controller_alone_signs_in_searches_and_plays() {
+    let mut t = Test::start(false);
+    t.until("the address field", |t| t.focus() == "sign-in-address");
+    t.pad(Pad::South);
+    assert!(t.has("typing"), "a field opens the keyboard on screen");
+    // The address is long and changes with every run, so only its end goes in key by key.
+    let address = t.server.address().to_owned();
+    let (start, end) = address.split_at(address.len() - 3);
+    t.type_text(start);
+    for digit in end.chars() {
+        let place = "1234567890".find(digit).unwrap();
+        t.type_on_screen(&format!("type-0-{place}"));
+    }
+    assert_eq!(t.rt.state.sign_in.address.text, address);
+    t.pad(Pad::Start);
+    t.until("the server", |t| t.focus() == "sign-in-name");
+    t.pad(Pad::South);
+    for key in ["type-2-2", "type-1-2", "type-3-6", "type-1-8"] {
+        t.type_on_screen(key);
+    }
+    assert_eq!(t.rt.state.sign_in.name.text, "demo");
+    t.pad(Pad::LeftTrigger);
+    t.type_on_screen("type-1-0");
+    t.type_on_screen("type-1-0");
+    assert_eq!(t.rt.state.sign_in.name.text, "demoQq", "a capital is for one letter");
+    t.pad(Pad::West);
+    t.pad(Pad::West);
+    t.pad(Pad::Start);
+    assert!(t.has("typing"), "the name is followed by the password");
+    t.type_text("demo");
+    assert!(t.says("••••") && t.rt.state.sign_in.password.text == "demo");
+    t.pad(Pad::Start);
+    t.until("home", |t| t.rt.state.stage == Stage::Browsing && t.focus() == "play");
+
+    t.pad(Pad::North);
+    assert!(*t.rt.state.page() == Page::Search && t.has("typing"));
+    t.type_text("silent harb");
+    t.until("results behind the keyboard", |t| {
+        t.rt.state.results.as_ref().is_some_and(|r| r.query == "silent harb" && !r.items.is_empty())
+    });
+    t.pad(Pad::East);
+    assert!(!t.has("typing") && *t.rt.state.page() == Page::Search);
+    assert_eq!(t.focus(), "search-field");
+    t.pad(Pad::Down);
+    assert!(t.focus().starts_with("result:"), "{}", t.focus());
+    t.pad(Pad::South);
+    t.until("its page", |t| matches!(t.rt.state.page(), Page::Detail(_)) && t.focus() == "play");
+    t.pad(Pad::South);
+    t.until("playback", |t| t.rt.state.watching.as_ref().is_some_and(|w| w.status.phase == Phase::Playing));
+    t.pad(Pad::East);
+    t.until("the page again", |t| t.rt.state.watching.is_none() && t.has("play"));
+}
+
+#[test]
+fn a_controller_reaches_everything_in_the_player() {
+    let mut t = Test::home();
+    t.play_next_up();
+    t.player.set(|s| s.time = 600.0);
+    t.pass(0.1);
+    t.pad(Pad::RightTrigger);
+    assert_eq!(t.player.last(), "seek 630 true");
+    t.pad(Pad::LookLeft);
+    assert_eq!(t.player.last(), "seek 620 true");
+    let volume = t.rt.state.config.volume;
+    t.pad(Pad::LookDown);
+    assert_eq!(t.player.last(), format!("volume {:.0}", volume - 5.0));
+    t.pad(Pad::North);
+    assert_eq!(t.player.last(), "select Audio Some(2)");
+    t.pad(Pad::West);
+    assert_eq!(t.player.last(), "select Subtitle Some(1)");
+    t.pad(Pad::Start);
+    assert_eq!(t.player.last(), "paused true");
+    t.pad(Pad::LeftStick);
+    assert!(t.rt.state.watching.as_ref().unwrap().status.muted);
+
+    // The rest is on screen, and every bit of it can be walked to.
+    t.pad(Pad::Down);
+    assert_eq!(t.focus(), "player-toggle");
+    let mut seen = Vec::new();
+    for _ in 0..16 {
+        seen.push(t.focus());
+        t.pad(Pad::Right);
+    }
+    for key in ["player-back-10", "player-mute", "player-audio", "player-subtitles", "player-speed", "player-full"] {
+        assert!(seen.iter().any(|s| s == key), "{key} is not among {seen:?}");
+    }
+    t.pad(Pad::RightStick);
+    assert!(t.has("help"));
+    t.pad(Pad::East);
+    assert!(!t.has("help") && t.rt.state.watching.is_some(), "back only closes the list");
+}
+
+#[test]
+fn the_shoulders_go_through_the_places_and_x_opens_a_titles_menu() {
+    let mut t = Test::home();
+    let places: Vec<Page> = crate::pages::places(&t.rt.state).into_iter().map(|p| p.0).collect();
+    for place in places.iter().skip(1).chain(places.first()) {
+        t.pad(Pad::RightShoulder);
+        assert_eq!(t.rt.state.page(), place);
+        t.until("the rail", |t| t.focus() == format!("rail-{}", place.key()));
+    }
+    t.pad(Pad::LeftShoulder);
+    assert_eq!(*t.rt.state.page(), Page::Settings);
+    t.pad(Pad::RightShoulder);
+
+    t.until("the rail", |t| t.focus() == "rail-page-home");
+    t.pad(Pad::Right);
+    t.pad(Pad::Down);
+    let card = t.focus();
+    assert!(card.starts_with("resume:"), "{card}");
+    t.pad(Pad::West);
+    assert!(t.has("acts") && t.focus() == "act-first", "{}", t.focus());
+    t.pad(Pad::LeftShoulder);
+    assert_eq!(*t.rt.state.page(), Page::Home, "with a menu open, the page stays");
+    t.pad(Pad::East);
+    assert!(!t.has("acts") && t.focus() == card, "{}", t.focus());
+}
+
+#[test]
+fn arrows_move_about_in_dialogs_and_out_of_fields() {
+    let mut t = Test::home();
+    t.press(Key::Text("/".into()));
+    t.until("the search field", |t| t.focus() == "search-field");
+    t.press(Key::Left);
+    assert_eq!(t.focus(), "rail-page-search");
+    t.press(Key::Right);
+    assert_eq!(t.focus(), "search-field");
+    t.rt.update(|s, tx| s.open(Page::Detail("movie00000".into()), tx));
+    t.until("the film", |t| t.has("add-to-playlist") && t.focus() == "play");
+    t.rt.update(|_, tx| tx.focus("add-to-playlist", true));
+    t.pass(0.1);
+    t.press(Key::Enter);
+    t.until("the playlists", |t| t.focus() == "add-to-name" && t.has("add-to-create"));
+    t.press(Key::Down);
+    assert_eq!(t.focus(), "add-to-create");
+    t.press(Key::Right);
+    assert_eq!(t.focus(), "add-to-cancel");
+    t.press(Key::Left);
+    t.press(Key::Up);
+    assert_eq!(t.focus(), "add-to-name");
+    t.press(Key::Escape);
+    assert!(!t.has("add-to") && matches!(t.rt.state.page(), Page::Detail(_)));
+}
+
+#[test]
+fn a_mouse_alone_has_menus_pages_and_shelves() {
+    let mut t = Test::home();
+    let latest = t.rt.state.home.iter().flatten().find(|r| r.library == "library-movies").expect("new films");
+    let film = latest.items.iter().find(|i| !i.user_data.played).expect("one not seen yet").id.clone();
+    let card = format!("latest-library-movies:{film}");
+    t.show(&card);
+    t.right_click(&card);
+    assert!(t.has("acts") && t.says("Mark as watched"));
+    t.click("act-Mark as watched");
+    assert!(!t.has("acts"));
+    let watched = |t: &Test| {
+        let rows = t.rt.state.home.iter().flatten();
+        rows.flat_map(|r| r.items.iter()).any(|i| i.id == film && i.user_data.played)
+    };
+    t.until("the mark", watched);
+
+    // Side buttons turn pages, and in a dialog they only close it.
+    t.click(&card);
+    let page = Page::Detail(film.clone());
+    t.until("its page", |t| *t.rt.state.page() == page && t.has("add-to-playlist"));
+    t.click("add-to-playlist");
+    t.side_button(PointerButton::Back);
+    assert!(!t.has("add-to") && *t.rt.state.page() == page);
+    t.side_button(PointerButton::Back);
+    assert_eq!(*t.rt.state.page(), Page::Home);
+    t.side_button(PointerButton::Forward);
+    assert_eq!(*t.rt.state.page(), page);
+    t.side_button(PointerButton::Back);
+
+    t.until("the shelf", |t| t.has("shelf-on-latest-library-movies"));
+    t.show("shelf-on-latest-library-movies");
+    let at = |t: &Test| t.rt.scroll_offset_f64("scroll-latest-library-movies").map_or(0.0, |o| o.0);
+    t.click("shelf-on-latest-library-movies");
+    t.pass(1.0);
+    assert!(at(&t) > 300.0, "{}", at(&t));
+    t.click("shelf-back-latest-library-movies");
+    t.pass(1.0);
+    assert_eq!(at(&t), 0.0);
+}
+
+#[test]
+fn a_double_click_fills_the_screen_and_leaves_it_playing() {
+    let mut t = Test::home();
+    t.play_next_up();
+    for _ in 0..2 {
+        t.rt.pointer_move(640.0, 300.0);
+        t.rt.pointer_down(640.0, 300.0);
+        t.rt.pointer_up(640.0, 300.0);
+        t.rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(format!("{:?}", t.rt.take_full_screen_request()), "Some(Toggle)");
+    assert_eq!(t.player.last(), "paused false");
+}
+
+#[test]
+fn the_keyboard_has_a_key_for_all_of_it() {
+    let mut t = Test::home();
+    let alt = |t: &mut Test, key: Key| {
+        t.rt.key(KeyEvent { key, mods: Mods { alt: true, ..Default::default() } });
+        t.pass(0.1);
+    };
+    t.press(Key::Command(','));
+    assert_eq!(*t.rt.state.page(), Page::Settings);
+    alt(&mut t, Key::Left);
+    assert_eq!(*t.rt.state.page(), Page::Home);
+    alt(&mut t, Key::Right);
+    assert_eq!(*t.rt.state.page(), Page::Settings);
+    t.press(Key::Function(1));
+    assert!(t.has("help"));
+    t.press(Key::Text("/".into()));
+    assert_eq!(*t.rt.state.page(), Page::Settings, "the page under a dialog is out of reach");
+    t.press(Key::Escape);
+    assert!(!t.has("help") && *t.rt.state.page() == Page::Settings);
+    t.press(Key::BrowserBack);
+    t.until("home", |t| *t.rt.state.page() == Page::Home && t.has("play"));
+
+    t.play_next_up();
+    t.press(Key::Text("3".into()));
+    assert_eq!(t.player.last(), "seek 810 true");
+    t.press(Key::Home);
+    assert_eq!(t.player.last(), "seek 0 true");
+    t.press(Key::Text(">".into()));
+    assert_eq!(t.player.last(), "speed 1.25");
+    t.press(Key::Text("?".into()));
+    assert!(t.has("help"));
+    t.press(Key::Text(" ".into()));
+    assert!(!t.has("help"), "Space presses Close, which has the focus");
+    assert_eq!(t.player.last(), "speed 1.25", "and doesn't reach the player");
+}
+
+#[test]
+fn a_mouse_alone_signs_in_and_searches() {
+    let mut t = Test::start(false);
+    t.until("the address field", |t| t.has("sign-in-address-keys"));
+    let address = t.server.address().to_owned();
+    t.type_text(&address[..address.len() - 1]);
+    t.click("sign-in-address-keys");
+    let last = "1234567890".find(address.chars().last().unwrap()).unwrap();
+    t.click(&format!("type-0-{last}"));
+    assert_eq!(t.rt.state.sign_in.address.text, address);
+    t.click("type-done");
+    t.until("the server", |t| t.has("sign-in-name-keys") && !t.has("typing"));
+    let demo = ["type-2-2", "type-1-2", "type-3-6", "type-1-8"];
+    t.click("sign-in-name-keys");
+    demo.iter().for_each(|key| t.click(key));
+    t.click("type-done");
+    demo.iter().for_each(|key| t.click(key));
+    assert_eq!((&*t.rt.state.sign_in.name.text, &*t.rt.state.sign_in.password.text), ("demo", "demo"));
+    t.click("type-done");
+    t.until("home", |t| t.rt.state.stage == Stage::Browsing && t.has("play"));
+    t.click("rail-page-search");
+    t.click("search-field-keys");
+    t.click("type-2-1");
+    t.click("type-1-7");
+    assert_eq!(t.rt.state.query.text, "si");
+    t.click("type-done");
+    t.until("results", |t| t.rt.state.results.as_ref().is_some_and(|r| r.query == "si" && !r.items.is_empty()));
+    assert!(!t.has("typing") && *t.rt.state.page() == Page::Search);
 }

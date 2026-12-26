@@ -11,7 +11,7 @@ use rune::{Color, Cursor, El, ScrollSpec, TextEdit, Transition, Tx, col, el, ico
 pub(crate) struct Adding {
     items: Vec<String>,
     title: String,
-    name: TextEdit,
+    pub name: TextEdit,
     /// `None` until the server has said.
     playlists: Option<Vec<Item>>,
 }
@@ -40,7 +40,12 @@ impl Ui {
         }
     }
 
-    fn add_into_new(&mut self) {
+    /// The name being typed for a playlist that doesn't exist yet.
+    pub(crate) fn new_playlist(&mut self) -> Option<&mut TextEdit> {
+        self.adding.as_mut().map(|a| &mut a.name)
+    }
+
+    pub(crate) fn add_into_new(&mut self) {
         let name = self.adding.as_ref().map(|a| a.name.text.trim().to_owned()).unwrap_or_default();
         if !name.is_empty() {
             self.add_into(AddTo::New(name));
@@ -91,6 +96,8 @@ pub(super) fn view(s: &Ui, room: Room, a: &Adding) -> El {
         .border(1.0, t.line)
         .shadow(12.0, 40.0, Color::srgb(0).alpha(0.5))
         .modal(true, |s: &mut Ui| s.adding = None)
+        .directional_focus()
+        .on_button(crate::parts::side_closes)
         .child(text("Add to a playlist").font(font::HEADING).color(t.text))
         .child(text(a.title.clone()).font(font::BODY).color(t.soft).max_w(inner).truncate())
         .child(field(

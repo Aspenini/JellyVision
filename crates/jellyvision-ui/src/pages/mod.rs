@@ -6,6 +6,7 @@ mod library;
 pub(crate) mod live;
 mod music;
 mod player;
+pub(crate) use player::SPEEDS;
 mod search;
 mod settings;
 mod sign_in;
@@ -34,7 +35,7 @@ pub(crate) fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     s.in_front.set(cx.window_focused());
 
     s.full.set(cx.is_full_screen());
-    let root = el().w_full().h_full().fill(s.theme.bg).directional_focus();
+    let root = el().w_full().h_full().fill(s.theme.bg).directional_focus().on_button(crate::parts::side_turns);
     let root = match (&s.watching, s.stage) {
         (Some(w), _) if !w.music => {
             let player = player::view(s, w, room, cx.is_full_screen());
@@ -65,6 +66,10 @@ pub(crate) fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 .children(s.meeting.as_ref().map(|m| crate::together::dialog(s, room, m)))
         }
     };
+    let root = root
+        .children(s.acting.as_ref().map(|a| crate::acts::menu(s, room, a)))
+        .children(s.typing.as_ref().map(|t| crate::typing::view(s, room, t)))
+        .children(s.helping.then(|| crate::help::dialog(s, room)));
     match &s.notice {
         Some((what, _)) => root.child(notice(s, room, what)),
         None => root,
@@ -88,8 +93,8 @@ fn scroller(s: &Ui, room: Room, key: String) -> El {
         })
 }
 
-fn rail(s: &Ui, room: Room) -> El {
-    let t = &s.theme;
+/// Where the rail leads, in its order.
+pub(crate) fn places(s: &Ui) -> Vec<(Page, &'static Icon, String)> {
     let mut places: Vec<(Page, &'static Icon, String)> = vec![(Page::Home, &HOME, "Home".into())];
     places.extend(s.libraries.iter().filter_map(|l| {
         let glyph = match l.collection_type.as_deref() {
@@ -105,7 +110,13 @@ fn rail(s: &Ui, room: Room) -> El {
         Some((Page::Library(l.id.clone()), glyph, l.name.clone()))
     }));
     places.push((Page::Search, &SEARCH, "Search".into()));
-    let settings = (Page::Settings, &SETTINGS, "Settings".to_owned());
+    places.push((Page::Settings, &SETTINGS, "Settings".into()));
+    places
+}
+
+fn rail(s: &Ui, room: Room) -> El {
+    let t = &s.theme;
+    let mut places = places(s);
     let item = |(page, glyph, name): (Page, &'static Icon, String)| {
         let here = *s.page() == page;
         let ink = if here { t.accent } else { t.soft };
@@ -133,8 +144,7 @@ fn rail(s: &Ui, room: Room) -> El {
                     .align(rune::Align::Center),
             )
     };
-    let bar = if room.narrow() {
-        places.push(settings);
+    if room.narrow() {
         // As many as there are libraries; what doesn't fit is a swipe away.
         let fits = places.len() as f32 * 76.0 <= room.w;
         let line = row().key("rail-places").size(room.w, 72.0).items_center().children(places.into_iter().map(item));
@@ -144,8 +154,10 @@ fn rail(s: &Ui, room: Room) -> El {
             .pin(Some(0.0), None, None, Some(0.0))
             .size(room.w, 72.0)
             .fill(t.bg.alpha(0.94))
-            .child(if fits { line.justify_evenly() } else { line.px(8.0).scroll_x() });
-    } else {
+            .child(if fits { line.justify_evenly() } else { line.px(8.0).scroll_x().scroll_x_wheel(true) });
+    }
+    let settings = places.pop().expect("settings come last");
+    let bar = {
         col()
             .key("rail")
             .role("navigation")

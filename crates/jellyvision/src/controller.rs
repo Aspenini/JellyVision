@@ -1,8 +1,8 @@
-//! Game controllers, turned into the keys the interface already understands.
+//! Game controllers: their events turned into what the interface knows of them.
 
 use gilrs::{Axis, Button, EventType, Gilrs};
-use jellyvision_ui::Ui;
-use rune::{AppHandle, Key, MediaKey};
+use jellyvision_ui::{Pad, Ui};
+use rune::AppHandle;
 use std::time::{Duration, Instant};
 
 /// How far the stick has to go to count, and how far back to stop counting.
@@ -15,12 +15,12 @@ const REPEAT: Duration = Duration::from_millis(110);
 pub fn listen(app: AppHandle<Ui>) {
     std::thread::spawn(move || {
         let Ok(mut gilrs) = Gilrs::new() else { return };
-        let mut pad = Pad::default();
+        let mut hands = Hands::default();
         loop {
-            let event = gilrs.next_event_blocking(pad.wait(Instant::now()));
-            if let Some(key) = pad.step(event.map(|e| e.event), Instant::now()) {
+            let event = gilrs.next_event_blocking(hands.wait(Instant::now()));
+            if let Some((pad, again)) = hands.step(event.map(|e| e.event), Instant::now()) {
                 app.update_if(move |ui, tx| {
-                    ui.on_controller(key, tx);
+                    ui.on_pad(pad, again, tx);
                     false
                 });
             }
@@ -28,41 +28,66 @@ pub fn listen(app: AppHandle<Ui>) {
     });
 }
 
+/// A stick, as the four directions it can point in.
 #[derive(Default)]
-struct Pad {
+struct Stick {
     x: f32,
     y: f32,
-    stick: Option<Key>,
-    /// The direction being held, and when it counts again.
-    held: Option<(Key, Instant)>,
+    points: Option<usize>,
 }
 
-impl Pad {
+/// Up, down, left and right.
+const LEFT: [Pad; 4] = [Pad::Up, Pad::Down, Pad::Left, Pad::Right];
+const RIGHT: [Pad; 4] = [Pad::LookUp, Pad::LookDown, Pad::LookLeft, Pad::LookRight];
+
+impl Stick {
+    /// Whether it points somewhere else than before.
+    fn moved(&mut self) -> bool {
+        let far = self.x.abs().max(self.y.abs());
+        let limit = if self.points.is_some() { RELEASED } else { PRESSED };
+        let points = (far > limit).then(|| match self.x.abs() > self.y.abs() {
+            true if self.x > 0.0 => 3,
+            true => 2,
+            false if self.y > 0.0 => 0,
+            false => 1,
+        });
+        std::mem::replace(&mut self.points, points) != points
+    }
+}
+
+#[derive(Default)]
+struct Hands {
+    left: Stick,
+    right: Stick,
+    /// What is being held, and when it counts again.
+    held: Option<(Pad, Instant)>,
+}
+
+impl Hands {
     /// How long until something happens by itself; `None` for never.
     fn wait(&self, now: Instant) -> Option<Duration> {
         self.held.as_ref().map(|(_, at)| at.saturating_duration_since(now))
     }
 
-    fn step(&mut self, event: Option<EventType>, now: Instant) -> Option<Key> {
+    /// What this comes to, and whether it only is still held.
+    fn step(&mut self, event: Option<EventType>, now: Instant) -> Option<(Pad, bool)> {
         match event {
-            Some(EventType::ButtonPressed(button, _)) => match direction(button) {
-                Some(key) => self.hold(key, now),
-                None => key(button),
-            },
+            Some(EventType::ButtonPressed(button, _)) => pad(button).map(|pad| self.hold(pad, now)),
             Some(EventType::ButtonReleased(button, _)) => {
-                let key = direction(button);
-                if key.is_some() && self.held.as_ref().map(|h| &h.0) == key.as_ref() {
+                if self.held.map(|h| h.0) == pad(button) {
                     self.held = None;
                 }
                 None
             }
             Some(EventType::AxisChanged(axis, value, _)) => {
                 match axis {
-                    Axis::LeftStickX => self.x = value,
-                    Axis::LeftStickY => self.y = value,
+                    Axis::LeftStickX => self.left.x = value,
+                    Axis::LeftStickY => self.left.y = value,
+                    Axis::RightStickX => self.right.x = value,
+                    Axis::RightStickY => self.right.y = value,
                     _ => return None,
                 }
-                self.stick_moved(now)
+                self.sticks_moved(now)
             }
             Some(EventType::Disconnected) => {
                 *self = Self::default();
@@ -70,57 +95,53 @@ impl Pad {
             }
             Some(_) => None,
             None => {
-                let (key, at) = self.held.as_mut().filter(|h| h.1 <= now)?;
+                let (pad, at) = self.held.as_mut().filter(|h| h.1 <= now)?;
                 *at = now + REPEAT;
-                Some(key.clone())
+                Some((*pad, true))
             }
         }
     }
 
-    fn stick_moved(&mut self, now: Instant) -> Option<Key> {
-        let far = self.x.abs().max(self.y.abs());
-        let limit = if self.stick.is_some() { RELEASED } else { PRESSED };
-        let points = (far > limit).then(|| match self.x.abs() > self.y.abs() {
-            true if self.x > 0.0 => Key::Right,
-            true => Key::Left,
-            false if self.y > 0.0 => Key::Up,
-            false => Key::Down,
-        });
-        if points == self.stick {
-            return None;
+    fn sticks_moved(&mut self, now: Instant) -> Option<(Pad, bool)> {
+        for (n, directions) in [LEFT, RIGHT].into_iter().enumerate() {
+            let stick = if n == 0 { &mut self.left } else { &mut self.right };
+            if !stick.moved() {
+                continue;
+            }
+            let points = stick.points.map(|n| directions[n]);
+            // Letting go of one stick says nothing about a button that is held meanwhile.
+            if self.held.is_some_and(|h| directions.contains(&h.0)) {
+                self.held = None;
+            }
+            return points.map(|pad| self.hold(pad, now));
         }
-        self.stick.clone_from(&points);
-        self.held = None;
-        points.and_then(|key| self.hold(key, now))
+        None
     }
 
-    fn hold(&mut self, key: Key, now: Instant) -> Option<Key> {
-        self.held = Some((key.clone(), now + FIRST_REPEAT));
-        Some(key)
+    fn hold(&mut self, pad: Pad, now: Instant) -> (Pad, bool) {
+        self.held = Some((pad, now + FIRST_REPEAT));
+        (pad, false)
     }
 }
 
-fn direction(button: Button) -> Option<Key> {
+fn pad(button: Button) -> Option<Pad> {
     Some(match button {
-        Button::DPadUp => Key::Up,
-        Button::DPadDown => Key::Down,
-        Button::DPadLeft => Key::Left,
-        Button::DPadRight => Key::Right,
-        _ => return None,
-    })
-}
-
-/// By where a button sits, not by its label, which differs between makers.
-fn key(button: Button) -> Option<Key> {
-    Some(match button {
-        Button::South => Key::Enter,
-        Button::East => Key::Escape,
-        Button::North => Key::Text("/".into()),
-        Button::Start => Key::Media(MediaKey::PlayPause),
-        Button::LeftTrigger => Key::PageUp,
-        Button::RightTrigger => Key::PageDown,
-        Button::LeftTrigger2 => Key::Media(MediaKey::Rewind),
-        Button::RightTrigger2 => Key::Media(MediaKey::FastForward),
+        Button::DPadUp => Pad::Up,
+        Button::DPadDown => Pad::Down,
+        Button::DPadLeft => Pad::Left,
+        Button::DPadRight => Pad::Right,
+        Button::South => Pad::South,
+        Button::East => Pad::East,
+        Button::West => Pad::West,
+        Button::North => Pad::North,
+        Button::LeftTrigger => Pad::LeftShoulder,
+        Button::RightTrigger => Pad::RightShoulder,
+        Button::LeftTrigger2 => Pad::LeftTrigger,
+        Button::RightTrigger2 => Pad::RightTrigger,
+        Button::Start => Pad::Start,
+        Button::Select => Pad::Select,
+        Button::LeftThumb => Pad::LeftStick,
+        Button::RightThumb => Pad::RightStick,
         _ => return None,
     })
 }
@@ -129,27 +150,40 @@ fn key(button: Button) -> Option<Key> {
 mod tests {
     use super::*;
 
+    // Codes only come from real devices, so the axes go in directly.
     #[test]
     fn a_tilted_stick_counts_once_then_repeats_until_let_go() {
-        let mut pad = Pad::default();
+        let mut hands = Hands::default();
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut tilt = |value: f32, ms| {
-            // Codes only come from real devices, so the axis goes in directly.
-            pad.x = value;
-            pad.stick_moved(at(ms))
+            hands.left.x = value;
+            hands.sticks_moved(at(ms))
         };
         assert_eq!(tilt(0.5, 0), None);
-        assert_eq!(tilt(0.7, 10), Some(Key::Right));
+        assert_eq!(tilt(0.7, 10), Some((Pad::Right, false)));
         assert_eq!(tilt(0.5, 20), None, "a little slack is not a second press");
-        assert_eq!(pad.wait(at(20)), Some(Duration::from_millis(370)));
-        assert_eq!(pad.step(None, at(200)), None);
-        assert_eq!(pad.step(None, at(390)), Some(Key::Right));
-        assert_eq!(pad.step(None, at(500)), Some(Key::Right));
-        pad.x = 0.1;
-        assert_eq!(pad.stick_moved(at(510)), None);
-        assert_eq!(pad.wait(at(510)), None, "nothing held, nothing to wake up for");
-        pad.y = -0.9;
-        assert_eq!(pad.stick_moved(at(520)), Some(Key::Down));
+        assert_eq!(hands.wait(at(20)), Some(Duration::from_millis(370)));
+        assert_eq!(hands.step(None, at(200)), None);
+        assert_eq!(hands.step(None, at(390)), Some((Pad::Right, true)));
+        assert_eq!(hands.step(None, at(500)), Some((Pad::Right, true)));
+        hands.left.x = 0.1;
+        assert_eq!(hands.sticks_moved(at(510)), None);
+        assert_eq!(hands.wait(at(510)), None, "nothing held, nothing to wake up for");
+        hands.left.y = -0.9;
+        assert_eq!(hands.sticks_moved(at(520)), Some((Pad::Down, false)));
+    }
+
+    #[test]
+    fn the_right_stick_is_a_stick_of_its_own() {
+        let mut hands = Hands::default();
+        let now = Instant::now();
+        hands.right.y = 0.9;
+        assert_eq!(hands.sticks_moved(now), Some((Pad::LookUp, false)));
+        hands.left.x = -0.9;
+        assert_eq!(hands.sticks_moved(now), Some((Pad::Left, false)));
+        hands.right.y = 0.0;
+        assert_eq!(hands.sticks_moved(now), None);
+        assert_eq!(hands.held.map(|h| h.0), Some(Pad::Left), "the other one is still held");
     }
 }

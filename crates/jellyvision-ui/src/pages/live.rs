@@ -49,7 +49,7 @@ pub(crate) struct LiveTv {
     /// Single programmes, and series.
     schedule: Option<(Vec<Timer>, Vec<Timer>)>,
     failed: Option<String>,
-    showing: Option<Showing>,
+    pub(crate) showing: Option<Showing>,
     look: f64,
     asked: f64,
     /// Seconds the guide has room for, noted by the view.
@@ -554,6 +554,8 @@ pub(super) fn dialog(s: &Ui, room: Room, open: &Showing) -> El {
         .border(1.0, t.line)
         .shadow(12.0, 40.0, Color::srgb(0).alpha(0.5))
         .modal(true, |s: &mut Ui| s.live.showing = None)
+        .directional_focus()
+        .on_button(crate::parts::side_closes)
         .child(text(item.name.clone()).font(font::PAGE).color(t.text).max_w(inner).wrap())
         .children(item.episode_title.clone().map(|e| text(e).font(font::HEADING).color(t.soft).max_w(inner).wrap()))
         .child(text(format!("{}  ·  {when}", name_of(channel))).font(font::META).color(t.soft).max_w(inner).wrap())

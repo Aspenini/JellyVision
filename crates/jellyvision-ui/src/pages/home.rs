@@ -1,4 +1,5 @@
 use super::scroller;
+use crate::acts::acts;
 use crate::format;
 use crate::icons::*;
 use crate::parts::{CAPTION, Room, Tile, button, cover_height, empty, facts, scenery, shelf};
@@ -65,7 +66,7 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
                 let Some(it) = item(s, i) else { return el() };
                 let tile = if wide { Tile::wide(s, &it, w) } else { Tile::poster(s, &it, w) };
                 let (hovered, focused, id) = (it.clone(), it.clone(), it.id.clone());
-                tile.build(s, w, h)
+                acts(tile.build(s, w, h), &it)
                     .on_press(move |s: &mut Ui, tx: &mut Tx| s.open(Page::Detail(id.clone()), tx))
                     .on_hover_change(move |s: &mut Ui, inside, tx| {
                         if inside {

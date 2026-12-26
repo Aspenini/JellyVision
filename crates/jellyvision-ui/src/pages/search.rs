@@ -1,7 +1,9 @@
 use super::scroller;
+use crate::acts::acts;
 use crate::icons::*;
 use crate::parts::{CAPTION, Room, Tile, cover_height, empty, shelf};
 use crate::state::{Page, Results, Ui};
+use crate::typing::{Field, opener, ways_out};
 use jellyvision_core::{Item, ItemKind};
 use rune::{Align, El, TextStyle, Tx, col, el, icon, row, text_input};
 
@@ -28,14 +30,15 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
     let field = row()
         .h(60.0)
         .w((room.content()).min(720.0))
-        .px(20.0)
+        .pl(20.0)
+        .pr(7.0)
         .gap(13.0)
         .items_center()
         .radius(16.0)
         .fill(t.text.alpha(0.08))
         .child(icon(&SEARCH, 22.0).color(t.faint))
         .child(
-            text_input(&s.query, style)
+            ways_out(text_input(&s.query, style), Field::Search)
                 .key("search-field")
                 .label("Search")
                 .single_line()
@@ -46,7 +49,8 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
                 .placeholder("Films, series, music, people", t.faint)
                 .on_edit(|s: &mut Ui| &mut s.query)
                 .on_input_change(|s: &mut Ui, _| s.search_changed()),
-        );
+        )
+        .child(opener(s, "search-field", Field::Search));
     let mut page = scroller(s, room, Page::Search.key()).child(row().pl(room.left()).pt(34.0).pb(28.0).child(field));
     let below = |message: El| row().pl(room.left()).pt(24.0).child(message);
 
@@ -90,7 +94,7 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
                     let id = item.id.clone();
                     let tile = if wide { Tile::wide(s, item, w) } else { Tile::poster(s, item, w) };
                     let song = (item.kind == ItemKind::Audio).then(|| item.clone());
-                    tile.build(s, w, h).on_press(move |s: &mut Ui, tx: &mut Tx| match &song {
+                    acts(tile.build(s, w, h), item).on_press(move |s: &mut Ui, tx: &mut Tx| match &song {
                         Some(song) => s.play(song, true, tx),
                         None => s.open(Page::Detail(id.clone()), tx),
                     })

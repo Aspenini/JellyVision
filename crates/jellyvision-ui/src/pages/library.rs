@@ -1,11 +1,12 @@
 use super::music::{Lead, song};
 use super::scroller;
+use crate::acts::acts;
 use crate::art;
 use crate::icons::*;
 use crate::parts::{CAPTION, GAP, Room, Tile, choices, cover_height, empty, round};
 use crate::state::{Page, Shelf, Ui};
 use crate::theme::font;
-use jellyvision_core::{Filter, Item, Part, Sort, View};
+use jellyvision_core::{Card, Filter, Item, Part, Sort, View, api::UserData};
 use rune::{Cursor, El, Tx, col, el, icon, row, text};
 
 const SORTS: [(Sort, &str); 5] = [
@@ -34,23 +35,32 @@ impl Ui {
     /// Plays the songs on the open library page from number `at` on.
     fn play_cards(&mut self, at: usize, shuffle: bool, tx: &mut Tx) {
         let Some(shelf) = &self.shelf else { return };
-        let songs = shelf.cards.iter().skip(at).take(MOST).map(|c| {
-            let music = c.music.as_deref().cloned().unwrap_or_default();
-            Item {
-                id: c.id.clone(),
-                name: c.name.clone(),
-                kind: c.kind,
-                artists: vec![music.artist],
-                album: music.album,
-                album_id: music.album_id,
-                album_primary_image_tag: music.album_cover,
-                run_time_ticks: music.ticks,
-                image_tags: c.poster.iter().map(|p| ("Primary".to_owned(), p.clone())).collect(),
-                ..Item::default()
-            }
-        });
-        let songs = songs.collect();
+        let songs = shelf.cards.iter().skip(at).take(MOST).map(item_of).collect();
         self.play_all(songs, 0, shuffle, tx);
+    }
+}
+
+/// As much of a title as its card says.
+fn item_of(c: &Card) -> Item {
+    let music = c.music.as_deref().cloned().unwrap_or_default();
+    let percentage = (c.progress > 0.0).then(|| f64::from(c.progress) * 100.0);
+    Item {
+        id: c.id.clone(),
+        name: c.name.clone(),
+        kind: c.kind,
+        artists: vec![music.artist],
+        album: music.album,
+        album_id: music.album_id,
+        album_primary_image_tag: music.album_cover,
+        run_time_ticks: music.ticks,
+        image_tags: c.poster.iter().map(|p| ("Primary".to_owned(), p.clone())).collect(),
+        user_data: UserData {
+            is_favorite: c.favorite,
+            played: c.played,
+            played_percentage: percentage,
+            ..UserData::default()
+        },
+        ..Item::default()
     }
 }
 
@@ -76,7 +86,7 @@ fn songs(s: &Ui, room: Room, shelf: &Shelf) -> El {
                 let seconds = music.ticks.map(jellyvision_core::api::ticks_to_seconds);
                 let line = song(s, format!("song-{i}"), Lead::Cover(cover), &c.name, &under, seconds, &c.id)
                     .on_press(move |s: &mut Ui, tx: &mut Tx| s.play_cards(i, false, tx));
-                row().w(w).h(60.0).items_center().child(line)
+                row().w(w).h(60.0).items_center().child(acts(line, &item_of(c)))
             },
         )
         .virtual_grid_cols(1)
@@ -287,8 +297,7 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
                 move |s: &Ui, i| {
                     let Some(card) = s.shelf.as_ref().and_then(|x| x.cards.get(i)) else { return el() };
                     let id = card.id.clone();
-                    Tile::card(s, card, w)
-                        .build(s, w, h)
+                    acts(Tile::card(s, card, w).build(s, w, h), &item_of(card))
                         .on_press(move |s: &mut Ui, tx: &mut Tx| s.open(Page::Detail(id.clone()), tx))
                 },
             )

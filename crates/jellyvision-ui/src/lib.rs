@@ -5,10 +5,13 @@
 
 #![forbid(unsafe_code)]
 
+mod acts;
 mod art;
 mod desk;
 mod format;
+mod help;
 mod icons;
+mod pad;
 mod pages;
 mod parts;
 mod queue;
@@ -18,9 +21,11 @@ mod state;
 mod tests;
 mod theme;
 mod together;
+mod typing;
 mod video;
 mod watch;
 
+pub use pad::Pad;
 pub use state::{Page, Ui};
 pub use video::Video;
 

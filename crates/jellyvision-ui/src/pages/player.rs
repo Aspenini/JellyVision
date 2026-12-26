@@ -12,7 +12,7 @@ use jellyvision_player::{Phase, TrackKind};
 use rune::{Color, Cursor, Drag, El, Icon, Phase as Press, SurfaceFit, Transition, Tx, col, el, icon, row, text};
 use std::f32::consts::PI;
 
-const SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+pub(crate) const SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 
 /// The player is dark whatever the theme: it belongs to the film.
 pub(super) fn white(alpha: f32) -> Color {
@@ -43,7 +43,9 @@ pub(super) fn view(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
                     } else {
                         s.toggle_pause(tx);
                     }
-                }),
+                })
+                // Its two clicks have paused and gone on again by now.
+                .on_double_press(|_: &mut Ui, tx: &mut Tx| tx.toggle_full_screen()),
         );
     if let Some(why) = &w.error {
         out = out.child(failure(room, why));
@@ -385,6 +387,9 @@ pub(super) fn volume(s: &Ui, w: &Watching) -> El {
         )
         .child(
             slider("player-volume", "Volume", 96.0, (level / 100.0) as f32, 0.0, Vec::new())
+                // It would keep left and right to itself, and with them the way to what is
+                // beside it. Keys and controllers have their own for the volume.
+                .focusable(false)
                 .range_value(level, 0.0, 100.0)
                 .on_step(|s: &mut Ui, steps, tx| s.set_volume(s.config.volume + f64::from(steps) * 5.0, tx))
                 .on_set_value(|s: &mut Ui, to, tx| s.set_volume(to, tx))

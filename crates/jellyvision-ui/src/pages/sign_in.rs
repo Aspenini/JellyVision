@@ -2,6 +2,7 @@ use super::settings::field;
 use crate::parts::{Room, button};
 use crate::state::Ui;
 use crate::theme::font;
+use crate::typing::{Field, opener, ways_out};
 use rune::{Color, El, ScrollSpec, Tx, col, el, row, text};
 use std::f32::consts::PI;
 
@@ -96,21 +97,23 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
 
 fn password(s: &Ui) -> El {
     let t = &s.theme;
+    let input = ways_out(rune::text_input(&s.sign_in.password, rune::TextStyle::new(16.0, 460.0)), Field::Password)
+        .key("sign-in-password")
+        .label("Password")
+        .secure()
+        .single_line()
+        .grow(1.0)
+        .min_w(0.0)
+        .h(50.0)
+        .px(15.0)
+        .align_y(rune::Align::Center)
+        .radius(12.0)
+        .fill(t.text.alpha(0.07))
+        .border(1.0, t.line)
+        .color(t.text)
+        .on_edit(|s: &mut Ui| &mut s.sign_in.password)
+        .on_submit(|s: &mut Ui, _: &mut Tx| s.submit_password());
     col().gap(7.0).child(text("Password").font(font::META).color(t.soft)).child(
-        rune::text_input(&s.sign_in.password, rune::TextStyle::new(16.0, 460.0))
-            .key("sign-in-password")
-            .label("Password")
-            .secure()
-            .single_line()
-            .w_full()
-            .h(50.0)
-            .px(15.0)
-            .align_y(rune::Align::Center)
-            .radius(12.0)
-            .fill(t.text.alpha(0.07))
-            .border(1.0, t.line)
-            .color(t.text)
-            .on_edit(|s: &mut Ui| &mut s.sign_in.password)
-            .on_submit(|s: &mut Ui, _: &mut Tx| s.submit_password()),
+        row().w_full().gap(8.0).items_center().child(input).child(opener(s, "sign-in-password", Field::Password)),
     )
 }

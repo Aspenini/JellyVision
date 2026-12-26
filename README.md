@@ -27,18 +27,42 @@ the Secret Service.
 
 ## Getting around
 
+Everything can be done with a keyboard, a controller or a mouse alone. F1, a press of the right stick,
+or *Keys and buttons* in the settings shows this list in the app.
+
 | | Keyboard | Controller |
 | --- | --- | --- |
 | Move, open, back | arrows, Enter, Esc | D-pad or left stick, A, B |
+| Back, forward | Alt + left, Alt + right | |
+| Menu of a title | Menu key or Shift+F10 | X |
 | Search | `/` or Ctrl+F | Y |
-| Play or pause | Space or `K` | Start |
-| Back or forward | `J`, `L`, or left and right | LT, RT |
+| Settings | Ctrl+, | |
+| The place before or after in the rail | | LB, RB |
+| Move faster | | right stick |
+| Refresh | F5 | |
+| Full screen | F11 anywhere, `F` in the player | View |
+
+| In the player | Keyboard | Controller |
+| --- | --- | --- |
+| Play or pause | Space or `K` | Menu |
+| Back or forward | `J`, `L`, or left and right | LT, RT, or right stick |
+| To the start, to a tenth | Home, `0` to `9` | |
 | Chapter back, on; with live TV, channel | Page Up, Page Down | LB, RB |
-| Volume, mute | `+`, `-`, `M` | |
-| Next audio track, next subtitles | `A`, `S` | |
+| Volume, mute | `+`, `-`, `M` | right stick, press the left one |
+| Next audio track, next subtitles | `A`, `S` | Y, X |
 | Subtitles earlier, later | `G`, `H` | |
 | Skip the intro, next, previous | `I`, `N`, `P` | |
-| Full screen | `F` in the player, F11 anywhere | |
+| Slower, faster | `<`, `>` | |
+| Queue, watch together | `Q`, `T` | |
+
+What has no button of its own is among the controls on screen: arrow or D-pad down, then pick. While
+an intro or the credits play, Enter or A takes the offer to skip them. A on a text field opens a
+keyboard on screen.
+
+With a mouse, the right button opens a title's menu, the side buttons go back and forward, and the
+arrows above a row move along it, as does Shift with the wheel. In the player, a click pauses, a
+double click fills the screen and the wheel changes the volume. The button beside a text field opens the
+keyboard on screen.
 
 ## How it is put together
 

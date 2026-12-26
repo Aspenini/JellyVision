@@ -1,10 +1,11 @@
 use super::music::{Lead, song};
 use super::{back_button, scroller};
+use crate::acts::acts;
 use crate::art;
 use crate::format;
 use crate::icons::*;
 use crate::parts::{
-    CAPTION, GAP, Room, Tile, button, choices, cover_height, empty, facts, picture, round, scenery, shelf,
+    CAPTION, GAP, Room, Tile, arrows, button, choices, cover_height, empty, facts, picture, round, scenery, shelf,
 };
 use crate::state::{Page, Ui, next_episode};
 use crate::theme::font;
@@ -100,7 +101,8 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
                 move |s, i| format!("extra:{}", of(s, i).map(|x| x.id).unwrap_or_default()).into(),
                 move |s, i| {
                     let Some(x) = of(s, i) else { return el() };
-                    Tile::extra(s, &x, w).build(s, w, h).on_press(move |s: &mut Ui, tx: &mut Tx| s.play(&x, false, tx))
+                    acts(Tile::extra(s, &x, w).build(s, w, h), &x)
+                        .on_press(move |s: &mut Ui, tx: &mut Tx| s.play(&x, false, tx))
                 },
             )
             .mt(18.0),
@@ -122,8 +124,7 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
                 move |s, i| {
                     let Some(x) = of(s, i) else { return el() };
                     let id = x.id.clone();
-                    Tile::poster(s, &x, w)
-                        .build(s, w, h)
+                    acts(Tile::poster(s, &x, w).build(s, w, h), &x)
                         .on_press(move |s: &mut Ui, tx: &mut Tx| s.open(Page::Detail(id.clone()), tx))
                 },
             )
@@ -438,7 +439,7 @@ fn tracks(room: Room, count: usize, h: f32) -> El {
 
 fn track(s: &Ui, x: &Item, i: usize, count: usize, w: f32, h: f32) -> El {
     let line = if x.kind == ItemKind::Audio { song_line(s, x, i) } else { film_line(s, x, i, h) };
-    row().w(w).h(h).gap(6.0).items_center().child(line).children(track_buttons(s, x, i, count, w))
+    row().w(w).h(h).gap(6.0).items_center().child(acts(line, x)).children(track_buttons(s, x, i, count, w))
 }
 
 fn song_line(s: &Ui, x: &Item, i: usize) -> El {
@@ -567,6 +568,10 @@ fn seasons(s: &Ui, room: Room, d: &Detail) -> El {
     // `choices` compares its values, and an index does that more cheaply than an id.
     let names: Vec<(usize, &str)> = d.seasons.iter().enumerate().map(|(n, x)| (n, x.name.as_str())).collect();
     let chosen = d.seasons.iter().position(|x| x.id == season).unwrap_or(usize::MAX);
+    let chosen = choices(s, "season", "Season", &names, chosen, |s, n, _| {
+        s.season = s.detail.as_ref().and_then(|d| Some(d.seasons.get(n)?.id.clone()));
+    });
+    let along = arrows(s, room, &format!("episodes-{season}"), here.len(), w);
     let of = |s: &Ui, i: usize| {
         let d = s.detail.as_ref()?;
         in_season(d, s.season.as_deref().unwrap_or_default()).nth(i).cloned()
@@ -584,7 +589,7 @@ fn seasons(s: &Ui, room: Room, d: &Detail) -> El {
             let id = x.id.clone();
             let mut tile = Tile::episode(s, &x, w);
             tile.current = s.detail.as_ref().is_some_and(|d| d.item.id == x.id);
-            tile.build(s, w, h).on_press(move |s: &mut Ui, tx: &mut Tx| {
+            acts(tile.build(s, w, h), &x).on_press(move |s: &mut Ui, tx: &mut Tx| {
                 // Its own page has the summary; from there it plays with one more press.
                 s.open(Page::Detail(id.clone()), tx);
             })
@@ -592,16 +597,15 @@ fn seasons(s: &Ui, room: Room, d: &Detail) -> El {
     );
     col()
         .mb(18.0)
-        .child(row().pl(room.left()).pr(room.gutter).child(choices(
-            s,
-            "season",
-            "Season",
-            &names,
-            chosen,
-            |s, n, _| {
-                s.season = s.detail.as_ref().and_then(|d| Some(d.seasons.get(n)?.id.clone()));
-            },
-        )))
+        .child(
+            row()
+                .pl(room.left())
+                .pr(room.gutter)
+                .justify_between()
+                .items_center()
+                .child(row().grow(1.0).min_w(0.0).child(chosen))
+                .children(along),
+        )
         .child(list)
 }
 

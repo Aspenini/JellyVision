@@ -198,6 +198,8 @@ pub(crate) fn dialog(s: &Ui, room: Room, c: &Casting) -> El {
         .border(1.0, t.line)
         .shadow(12.0, 40.0, Color::srgb(0).alpha(0.5))
         .modal(true, |s: &mut Ui| s.casting = None)
+        .directional_focus()
+        .on_button(crate::parts::side_closes)
         .child(
             row()
                 .w(inner)

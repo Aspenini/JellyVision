@@ -1,5 +1,6 @@
 //! What happens around a playing video: starting, reporting, skipping, going on to the next.
 
+use crate::pages::SPEEDS;
 use crate::queue::Repeat;
 use crate::state::Ui;
 use jellyvision_core::api::{Ask, Repeating};
@@ -732,6 +733,29 @@ impl Ui {
         self.show_controls(tx);
     }
 
+    /// One step faster or slower. A group has the one speed, and a channel its own.
+    fn change_speed(&mut self, by: isize, tx: &mut Tx) {
+        let shared = self.is_shared();
+        let Some(w) = self.watching.as_ref().filter(|w| !w.live && !shared) else { return };
+        let now = SPEEDS.iter().rposition(|s| *s <= w.status.speed + 0.01).unwrap_or(0);
+        let speed = SPEEDS[now.saturating_add_signed(by).min(SPEEDS.len() - 1)];
+        self.video.with(|p| p.set_speed(speed));
+        self.say(if speed == 1.0 { "Normal speed".into() } else { format!("Speed {speed}×") });
+        self.show_controls(tx);
+    }
+
+    /// Does what is on offer at the moment, if something is.
+    fn take_offer(&mut self, tx: &mut Tx) -> bool {
+        if self.up_next().is_some() {
+            self.play_next(tx);
+        } else if let Some(end) = self.watching.as_ref().and_then(Watching::intro_end) {
+            self.seek(end, true);
+        } else {
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn on_player_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         if matches!(event.key, Key::Media(_)) && !self.takes_media_key() {
             return true;
@@ -763,6 +787,24 @@ impl Ui {
                 }
                 "+" | "=" => self.set_volume(volume + 5.0, tx),
                 "-" => self.set_volume(volume - 5.0, tx),
+                "<" => self.change_speed(-1, tx),
+                ">" => self.change_speed(1, tx),
+                "t" => self.meet(tx),
+                "q" if self.queue.is_some() && !self.listening => {
+                    if let Some(w) = &mut self.watching {
+                        w.menu = if w.menu == Some(Menu::Queue) { None } else { Some(Menu::Queue) };
+                    }
+                    self.show_controls(tx);
+                    tx.animated();
+                    tx.focus_when_shown("menu-chosen", true);
+                }
+                digit if digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit() => {
+                    let part = f64::from(digit.as_bytes()[0] - b'0') / 10.0;
+                    if let Some(to) = self.watching.as_ref().map(|w| w.duration() * part) {
+                        self.seek(to, true);
+                    }
+                    self.show_controls(tx);
+                }
                 "n" => self.play_next(tx),
                 "p" => self.play_previous(tx),
                 "i" => {
@@ -779,12 +821,17 @@ impl Ui {
             Key::Media(MediaKey::Rewind) => self.skip(-10.0, tx),
             Key::Media(MediaKey::Stop) => self.stop_watching(tx),
             Key::Function(11) => tx.toggle_full_screen(),
+            Key::Home => {
+                self.seek(0.0, true);
+                self.show_controls(tx);
+            }
             Key::PageUp if self.watching.as_ref().is_some_and(|w| w.live) => self.play_previous(tx),
             Key::PageDown if self.watching.as_ref().is_some_and(|w| w.live) => self.play_next(tx),
             Key::PageUp | Key::PageDown => return self.skip_chapter(event.key == Key::PageDown, tx),
             // With a button focused, arrows move between buttons; these are what's left over.
             Key::Left if tx.focused().is_none() => self.skip(-10.0, tx),
             Key::Right if tx.focused().is_none() => self.skip(10.0, tx),
+            Key::Enter if (!shown || tx.focused().is_none()) && self.take_offer(tx) => {}
             Key::Up | Key::Down | Key::Enter if !shown || tx.focused().is_none() => {
                 self.show_controls(tx);
                 tx.focus_when_shown("player-toggle", true);
