@@ -48,14 +48,33 @@ impl Quality {
     }
 }
 
+/// How a video is fitted to a screen of another shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Picture {
+    /// All of it, with bars where it ends.
+    #[default]
+    Whole,
+    /// Without bars; what sticks out is cut off.
+    Fill,
+    /// Without bars, and out of shape.
+    Stretch,
+    /// As if it were made in this shape, for videos that say so wrongly.
+    Wide,
+    Old,
+}
+
 /// Who is signed in where. The token is not here but in the [`SecretStore`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
     pub server: String,
     pub server_id: String,
     pub server_name: String,
     pub user_id: String,
     pub user_name: String,
+    /// The tag of the picture the user has on the server.
+    #[serde(default)]
+    pub picture: Option<String>,
 }
 
 impl Account {
@@ -63,15 +82,26 @@ impl Account {
     pub fn secret_name(&self) -> String {
         format!("{}/{}", self.server_id, self.user_id)
     }
+
+    /// Whether both are the same user of the same server, whatever else has changed.
+    pub fn is(&self, other: &Self) -> bool {
+        (&self.server_id, &self.user_id) == (&other.server_id, &other.user_id)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub account: Option<Account>,
+    /// Everybody who has signed in here and not out again.
+    pub accounts: Vec<Account>,
+    /// Asks at every start who it is, with several accounts to choose from.
+    pub ask_who: bool,
     /// Identifies this installation to servers. Made up once.
     pub device_id: String,
     pub theme: ThemeName,
+    /// Of the interface: `de`, `pt-BR`. Empty for the system's.
+    pub language: String,
     pub reduced_motion: bool,
     /// Size of everything, `1.0` for a desk, more for a sofa.
     pub scale: f32,
@@ -82,6 +112,11 @@ pub struct Config {
     pub autoplay_next: bool,
     pub skip_intros: bool,
     pub volume: f64,
+    pub picture: Picture,
+    /// Rows of the home page by [`crate::HomeRow::id`], in the order they are wanted. Those that
+    /// aren't named come after them.
+    pub home_order: Vec<String>,
+    pub home_hidden: Vec<String>,
     /// In full screen, gives the screen a refresh rate the video fits.
     pub match_refresh_rate: bool,
     /// The player's name for a sound device. Empty for the system's choice.
@@ -104,14 +139,21 @@ pub struct Config {
     pub subtitle_color: String,
     pub subtitle_box: bool,
     pub artwork_limit_mb: u64,
+    /// How long each photo of a slideshow stays.
+    pub slide_seconds: f64,
+    /// Height of a book's letters.
+    pub reading_size: f32,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             account: None,
+            accounts: Vec::new(),
+            ask_who: false,
             device_id: String::new(),
             theme: ThemeName::default(),
+            language: String::new(),
             reduced_motion: false,
             scale: 1.0,
             quality: Quality::default(),
@@ -121,6 +163,9 @@ impl Default for Config {
             autoplay_next: true,
             skip_intros: false,
             volume: 100.0,
+            picture: Picture::default(),
+            home_order: Vec::new(),
+            home_hidden: Vec::new(),
             match_refresh_rate: false,
             audio_device: String::new(),
             passthrough: Vec::new(),
@@ -134,6 +179,8 @@ impl Default for Config {
             subtitle_color: "#FFFFFF".into(),
             subtitle_box: false,
             artwork_limit_mb: 1024,
+            slide_seconds: 6.0,
+            reading_size: 18.0,
         }
     }
 }
@@ -148,6 +195,10 @@ impl Config {
             .unwrap_or_default();
         config.scale = if config.scale.is_finite() { config.scale.clamp(0.75, 2.5) } else { 1.0 };
         config.volume = if config.volume.is_finite() { config.volume.clamp(0.0, 150.0) } else { 100.0 };
+        config.slide_seconds =
+            if config.slide_seconds.is_finite() { config.slide_seconds.clamp(1.0, 600.0) } else { 6.0 };
+        config.reading_size =
+            if config.reading_size.is_finite() { config.reading_size.clamp(10.0, 60.0) } else { 18.0 };
         config.audio_delay = if config.audio_delay.is_finite() { config.audio_delay.clamp(-5.0, 5.0) } else { 0.0 };
         config.subtitle_size =
             if config.subtitle_size.is_finite() { config.subtitle_size.clamp(0.25, 4.0) } else { 1.0 };
@@ -157,6 +208,14 @@ impl Config {
             config.device_id = new_id();
         }
         config
+    }
+
+    /// Puts an account on the list, in the place it had if it was there.
+    pub(crate) fn remember(&mut self, account: Account) {
+        match self.accounts.iter_mut().find(|a| a.is(&account)) {
+            Some(known) => *known = account,
+            None => self.accounts.push(account),
+        }
     }
 
     /// Replaces the file in one step, so a crash leaves either the old settings or the new ones.
@@ -191,6 +250,10 @@ mod tests {
         std::fs::write(dir.path().join("settings.json"), r#"{"scale": 900, "volume": 40}"#).unwrap();
         let odd = Config::load(dir.path());
         assert_eq!((odd.scale, odd.volume), (2.5, 40.0));
+        let old = r#"{"account": {"server": "http://s", "server_id": "1", "server_name": "S", "user_id": "2", "user_name": "U"}}"#;
+        std::fs::write(dir.path().join("settings.json"), old).unwrap();
+        let old = Config::load(dir.path());
+        assert!(old.account.is_some_and(|a| a.user_name == "U"), "from before there was a list");
         std::fs::write(dir.path().join("settings.json"), "{ not json").unwrap();
         assert_eq!(Config::load(dir.path()).theme, ThemeName::Midnight);
     }

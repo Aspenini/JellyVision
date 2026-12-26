@@ -11,8 +11,8 @@ mod render;
 mod software;
 
 use crate::{
-    Device, FrameSink, Media, Notify, Options, Phase, Player, PlayerError, Preferences, Status, SubtitleFile, Track,
-    TrackKind,
+    Device, Facts, Fit, FrameSink, Media, Notify, Options, Phase, Player, PlayerError, Preferences, Status,
+    SubtitleFile, Track, TrackKind,
 };
 use ffi::{Api, end_reason, event, format};
 use std::collections::HashMap;
@@ -183,6 +183,16 @@ impl MpvPlayer {
         let p = self.preferences.clone();
         let there = lock(&self.shared.status).devices.iter().any(|d| d.id == p.device);
         self.tell("audio-device", if there { p.device } else { "auto".into() });
+        // Stretched, the picture has no shape to keep.
+        self.tell("keepaspect", if p.fit == Fit::Stretch { "no" } else { "yes" }.into());
+        self.tell("panscan", if p.fit == Fit::Fill { "1" } else { "0" }.into());
+        self.tell(
+            "video-aspect-override",
+            match p.fit {
+                Fit::Shape(w, h) => format!("{w}:{h}"),
+                _ => "-1".into(),
+            },
+        );
         self.tell("audio-exclusive", if p.exclusive { "yes" } else { "no" }.into());
         // Sound that leaves undecoded can't be worked on, so evening it out goes first.
         self.tell("audio-spdif", if p.even_volume { String::new() } else { p.passthrough.join(",") });
@@ -340,6 +350,14 @@ const OBSERVED: &[(&str, c_int)] = &[
     ("frame-drop-count", format::INT64),
     ("audio-device-list", format::STRING),
     ("container-fps", format::DOUBLE),
+    ("video-params/w", format::INT64),
+    ("video-params/h", format::INT64),
+    ("video-params/gamma", format::STRING),
+    ("video-bitrate", format::DOUBLE),
+    ("audio-params/channel-count", format::INT64),
+    ("audio-params/samplerate", format::INT64),
+    ("audio-bitrate", format::DOUBLE),
+    ("cache-speed", format::INT64),
 ];
 
 enum Value<'a> {
@@ -449,9 +467,46 @@ fn apply(s: &mut Status, name: &str, value: Option<Value<'_>>) -> bool {
             replace(&mut s.decoder, if v == "no" { String::new() } else { v.to_owned() })
         }
         ("audio-device-list", Some(Value::Text(v))) => replace(&mut s.devices, devices(v)),
-        ("track-list", Some(Value::Text(v))) => replace(&mut s.tracks, tracks(v)),
+        ("track-list", Some(Value::Text(v))) => {
+            (s.facts.video_codec, s.facts.audio_codec) = codecs(v);
+            replace(&mut s.tracks, tracks(v))
+        }
+        (name, Some(value)) => {
+            known(&mut s.facts, name, &value);
+            // They change all the time. Whoever shows them draws often enough for the clock.
+            false
+        }
         _ => false,
     }
+}
+
+fn known(f: &mut Facts, name: &str, value: &Value<'_>) {
+    match (name, value) {
+        ("video-params/w", Value::Number(v)) => f.width = *v as i64,
+        ("video-params/h", Value::Number(v)) => f.height = *v as i64,
+        ("video-params/gamma", Value::Text(v)) => f.gamma = (*v).to_owned(),
+        ("video-bitrate", Value::Number(v)) => f.video_bitrate = *v,
+        ("audio-params/channel-count", Value::Number(v)) => f.channels = *v as i64,
+        ("audio-params/samplerate", Value::Number(v)) => f.sample_rate = *v as i64,
+        ("audio-bitrate", Value::Number(v)) => f.audio_bitrate = *v,
+        ("cache-speed", Value::Number(v)) => f.network = *v,
+        _ => {}
+    }
+}
+
+/// Of the picture and the sound that play now.
+fn codecs(json: &str) -> (String, String) {
+    #[derive(serde::Deserialize)]
+    struct Raw {
+        #[serde(rename = "type")]
+        kind: String,
+        codec: Option<String>,
+        #[serde(default)]
+        selected: bool,
+    }
+    let raw: Vec<Raw> = serde_json::from_str(json).unwrap_or_default();
+    let of = |kind: &str| raw.iter().find(|t| t.selected && t.kind == kind).and_then(|t| t.codec.clone());
+    (of("video").unwrap_or_default(), of("audio").unwrap_or_default())
 }
 
 fn replace<T: PartialEq>(slot: &mut T, value: T) -> bool {

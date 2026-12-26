@@ -1,8 +1,8 @@
 //! The player and the surface its pictures land on.
 
 use jellyvision_player::{
-    Controls, FrameSink, Media, MemoryFrame, MpvPlayer, NoControls, Now, Options, Player, Preferences, Press, Screen,
-    Status, SystemScreen, system_controls,
+    Controls, FrameSink, Media, MemoryFrame, MpvPlayer, NoControls, Now, Options, Player, PlayerError, Preferences,
+    Press, Screen, Status, SystemScreen, system_controls,
 };
 use rune::Waker;
 use rune::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, PlaneRecycler};
@@ -23,7 +23,7 @@ pub struct Video {
 struct Slot {
     player: Option<Box<dyn Player>>,
     starting: bool,
-    error: Option<String>,
+    error: Option<PlayerError>,
     /// Asked for while the player was still starting.
     waiting: Option<Media>,
     volume: f64,
@@ -117,7 +117,7 @@ impl Video {
                     }
                     slot.player = Some(Box::new(player));
                 }
-                Err(e) => slot.error = Some(e.to_string()),
+                Err(e) => slot.error = Some(e),
             }
             drop(slot);
             waker();
@@ -162,7 +162,7 @@ impl Video {
     pub fn status(&self) -> Result<Option<Status>, String> {
         let slot = self.slot();
         match &slot.error {
-            Some(e) => Err(e.clone()),
+            Some(e) => Err(crate::trouble::no_player(e)),
             None => Ok(slot.player.as_ref().map(|p| p.status())),
         }
     }

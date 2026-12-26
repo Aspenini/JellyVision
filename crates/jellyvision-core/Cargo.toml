@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 jellyvision-api.workspace = true
+jellyvision-books.workspace = true
 jellyvision-cache.workspace = true
 bytes = "1.12.2"
 getrandom = "0.4"

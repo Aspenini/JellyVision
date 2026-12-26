@@ -2,8 +2,8 @@
 //! Skipped, saying so, where libmpv isn't installed.
 
 use jellyvision_player::{
-    FrameSink, Media, MemoryFrame, MpvPlayer, Options, Phase, Player, PlayerError, Preferences, Status, SubtitleFile,
-    TrackKind,
+    Fit, FrameSink, Media, MemoryFrame, MpvPlayer, Options, Phase, Player, PlayerError, Preferences, Status,
+    SubtitleFile, TrackKind,
 };
 use std::io::{BufRead, BufReader, Write};
 use std::sync::{Arc, Mutex};
@@ -76,6 +76,34 @@ fn a_video_plays_draws_pauses_and_seeks() {
     assert!(sink.last.lock().unwrap().is_none());
 }
 
+/// A picture twice as high as it is wide, red above and blue below, on a screen of the usual shape.
+#[test]
+fn a_picture_fits_the_screen_the_way_it_was_asked_to() {
+    let Some((mut p, sink)) = player() else { return };
+    p.load(&media("color=c=red:size=180x360:rate=30:duration=20,drawbox=y=270:h=90:c=blue:t=fill"));
+    let mut look = |fit: Fit| {
+        p.prefer(&Preferences { fit, ..Preferences::default() });
+        std::thread::sleep(Duration::from_millis(300));
+        let (w, _, pixels) = sink.last.lock().unwrap().clone().expect("a frame was drawn");
+        let at = |x: usize, y: usize| match &pixels[(y * w as usize + x) * 4..][..3] {
+            [_, _, red] if *red > 200 => "red",
+            [blue, _, _] if *blue > 200 => "blue",
+            _ => "black",
+        };
+        // Left edge, middle, and the bottom of the middle.
+        [at(4, 90), at(160, 90), at(160, 175)]
+    };
+    assert_eq!(look(Fit::Whole), ["black", "red", "blue"]);
+    assert_eq!(look(Fit::Fill), ["red", "red", "red"], "the blue is cut off");
+    assert_eq!(look(Fit::Stretch), ["red", "red", "blue"]);
+    assert_eq!(look(Fit::Shape(16, 9)), ["red", "red", "blue"]);
+    assert_eq!(look(Fit::Shape(4, 3)), ["black", "red", "blue"]);
+    assert_eq!(look(Fit::Whole), ["black", "red", "blue"], "and back again");
+    let s = wait(&p, "its size", |s| s.facts.width > 0);
+    assert_eq!((s.facts.width, s.facts.height), (180, 360));
+    assert!(!s.facts.video_codec.is_empty());
+}
+
 #[test]
 fn a_file_that_cannot_play_says_why() {
     let Some((mut p, _)) = player() else { return };
@@ -139,6 +167,7 @@ fn volume_and_mute_belong_to_the_user_not_the_video() {
 fn sound_and_subtitles_can_be_shaped_while_playing() {
     let Some((mut p, _)) = player() else { return };
     let prefer = Preferences {
+        fit: Fit::Whole,
         device: "wasapi/{gone}".into(),
         passthrough: ["ac3", "eac3", "dts", "dts-hd", "truehd"].map(Into::into).to_vec(),
         exclusive: true,

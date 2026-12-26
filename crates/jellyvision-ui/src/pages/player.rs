@@ -1,7 +1,8 @@
-use super::live;
+use super::{live, more};
 use crate::art;
 use crate::format;
 use crate::icons::*;
+use crate::lang::{tr, trf};
 use crate::parts::Room;
 use crate::queue::{Queue, Repeat};
 use crate::state::Ui;
@@ -15,7 +16,7 @@ use std::f32::consts::PI;
 pub(crate) const SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 
 /// The player is dark whatever the theme: it belongs to the film.
-pub(super) fn white(alpha: f32) -> Color {
+pub(crate) fn white(alpha: f32) -> Color {
     Color::srgb(0xFFFFFF).alpha(alpha)
 }
 
@@ -52,22 +53,25 @@ pub(super) fn view(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
     } else if w.is_waiting() {
         out = out.child(waiting(
             room,
-            if w.converting || w.switching { "The server is converting this for playback" } else { "Loading" },
+            if w.converting || w.switching { tr("The server is converting this for playback") } else { tr("Loading") },
         ));
     } else if s.waits_for_others() {
-        out = out.child(waiting(room, "Waiting for the others"));
+        out = out.child(waiting(room, tr("Waiting for the others")));
     }
     if w.controls || w.error.is_some() {
         out = out.child(top(s, w, room)).child(bottom(s, w, room, full));
     }
+    if s.inspecting && w.error.is_none() {
+        out = out.child(more::details(s, w, room));
+    }
     let lift = if w.controls { 150.0 } else { 40.0 };
     let offer = if let Some(next) = s.up_next() {
         let number = format::episode_number(next).map(|n| format!("{n}  ")).unwrap_or_default();
-        let label = format!("Next: {number}{}", next.name);
+        let label = trf!("Next: {what}", what = format!("{number}{}", next.name));
         Some(pill("next-episode", &NEXT, label).on_press(|s: &mut Ui, tx: &mut Tx| s.play_next(tx)))
     } else {
         w.intro_end()
-            .map(|end| pill("skip-intro", &NEXT, "Skip intro".into()).on_press(move |s: &mut Ui| s.seek(end, true)))
+            .map(|end| pill("skip-intro", &NEXT, tr("Skip intro").into()).on_press(move |s: &mut Ui| s.seek(end, true)))
     };
     out.children(offer.map(|o| o.pin(None, None, Some(room.gutter), Some(lift)).max_w(room.w - room.gutter * 2.0)))
 }
@@ -99,7 +103,7 @@ fn pill(key: &str, glyph: &'static Icon, label: String) -> El {
         .child(text(label).font(font::BUTTON).color(Color::srgb(0)).truncate())
 }
 
-pub(super) fn control(key: &str, glyph: &'static Icon, label: &str, size: f32) -> El {
+pub(crate) fn control(key: &str, glyph: &'static Icon, label: &str, size: f32) -> El {
     row()
         .key(key.to_owned())
         .role("button")
@@ -131,7 +135,7 @@ fn top(s: &Ui, w: &Watching, room: Room) -> El {
         .linear_gradient(PI, [(0.0, Color::srgb(0).alpha(0.72)), (1.0, Color::srgb(0).alpha(0.0))])
         .transition(Transition::opacity())
         .child(
-            control("player-back", &BACK, "Stop and go back", 46.0)
+            control("player-back", &BACK, tr("Stop and go back"), 46.0)
                 .on_press(|s: &mut Ui, tx: &mut Tx| s.stop_watching(tx)),
         )
         .child(
@@ -142,7 +146,7 @@ fn top(s: &Ui, w: &Watching, room: Room) -> El {
         )
         .child(el().grow(1.0))
         .children((!w.live).then(|| {
-            let button = control("player-together", &TOGETHER, "Watch together", 46.0);
+            let button = control("player-together", &TOGETHER, tr("Watch together"), 46.0);
             let button = if s.is_shared() { button.fill(white(0.24)) } else { button };
             button.on_press(|s: &mut Ui, tx: &mut Tx| s.meet(tx))
         }))
@@ -157,35 +161,40 @@ fn bottom(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
     let compact = room.w < 760.0;
     let clock = || {
         if w.live {
-            return text("Live").font(font::TIME).color(white(0.9));
+            return text(tr("Live")).font(font::TIME).color(white(0.9));
         }
         let times = format!("{}  /  {}", format::clock(time), format::clock(duration));
         text(times).font(font::TIME).color(white(0.9))
     };
     let mut left = row().gap(4.0).items_center().child(
-        control("player-toggle", if paused { &PLAY } else { &PAUSE }, if paused { "Play" } else { "Pause" }, 56.0)
-            .on_press(|s: &mut Ui, tx: &mut Tx| s.toggle_pause(tx)),
+        control(
+            "player-toggle",
+            if paused { &PLAY } else { &PAUSE },
+            if paused { tr("Play") } else { tr("Pause") },
+            56.0,
+        )
+        .on_press(|s: &mut Ui, tx: &mut Tx| s.toggle_pause(tx)),
     );
     if s.queue.is_some() && !compact {
         left = left.child(
-            control("player-previous", &PREVIOUS, "Previous", 46.0)
+            control("player-previous", &PREVIOUS, tr("Previous"), 46.0)
                 .on_press(|s: &mut Ui, tx: &mut Tx| s.play_previous(tx)),
         );
     }
     if !compact && !w.live {
-        left = left.child(jump("player-back-10", "−10", "Back 10 seconds", -10.0)).child(jump(
+        left = left.child(jump("player-back-10", "−10", tr("Back 10 seconds"), -10.0)).child(jump(
             "player-on-10",
             "+10",
-            "Forward 10 seconds",
+            tr("Forward 10 seconds"),
             10.0,
         ));
     }
     let left = left
         .children(s.next_item().map(|next| {
             let label = match next.kind {
-                ItemKind::Episode if s.queue.is_none() => "Next episode",
-                ItemKind::TvChannel => "Next channel",
-                _ => "Next",
+                ItemKind::Episode if s.queue.is_none() => tr("Next episode"),
+                ItemKind::TvChannel => tr("Next channel"),
+                _ => tr("Next"),
             };
             control("player-next", &NEXT, label, 46.0).on_press(|s: &mut Ui, tx: &mut Tx| s.play_next(tx))
         }))
@@ -195,27 +204,28 @@ fn bottom(s: &Ui, w: &Watching, room: Room, full: bool) -> El {
         right = right.child(volume(s, w));
     }
     if tracks(TrackKind::Audio) > 0 {
-        right = right.child(menu_button("player-audio", &AUDIO, "Audio", Menu::Audio));
+        right = right.child(menu_button("player-audio", &AUDIO, tr("Audio"), Menu::Audio));
     }
     if tracks(TrackKind::Subtitle) > 0 {
-        right = right.child(menu_button("player-subtitles", &SUBTITLES, "Subtitles", Menu::Subtitles));
+        right = right.child(menu_button("player-subtitles", &SUBTITLES, tr("Subtitles"), Menu::Subtitles));
     }
     if !w.chapters().is_empty() {
-        right = right.child(menu_button("player-chapters", &CHAPTERS, "Chapters", Menu::Chapters));
+        right = right.child(menu_button("player-chapters", &CHAPTERS, tr("Chapters"), Menu::Chapters));
     }
     if s.queue.is_some() {
-        let label = if w.live { "Channels" } else { "Queue" };
+        let label = if w.live { tr("Channels") } else { tr("Queue") };
         right = right.child(menu_button("player-queue", &QUEUE, label, Menu::Queue));
     }
     // A group has the one speed.
     if !w.live && !s.is_shared() {
-        right = right.child(menu_button("player-speed", &SPEED, "Speed", Menu::Speed));
+        right = right.child(menu_button("player-speed", &SPEED, tr("Speed"), Menu::Speed));
     }
+    right = right.child(menu_button("player-more", &SETTINGS, tr("Picture and details"), Menu::More));
     right = right.child(
         control(
             "player-full",
             if full { &WINDOWED } else { &FULL },
-            if full { "Leave full screen" } else { "Full screen" },
+            if full { tr("Leave full screen") } else { tr("Full screen") },
             46.0,
         )
         .on_press(|_: &mut Ui, tx: &mut Tx| tx.toggle_full_screen()),
@@ -325,14 +335,14 @@ pub(super) fn scrub(s: &Ui, w: &Watching, width: f32, compact: bool) -> El {
     });
     slider(
         "player-scrub",
-        "Position",
+        tr("Position"),
         width,
         part(time),
         part(w.status.buffered),
         gaps.chain(preview(s, w, width, compact)).collect(),
     )
     .range_value(time, 0.0, duration.max(1.0))
-    .a11y_value(format!("{} of {}", format::clock(time), format::clock(duration)))
+    .a11y_value(trf!("{n} of {all}", n = format::clock(time), all = format::clock(duration)))
     .on_step(|s: &mut Ui, steps, tx| s.skip(f64::from(steps) * 10.0, tx))
     .on_set_value(|s: &mut Ui, to, _| s.seek(to, true))
     .on_pointer_move_local(|s: &mut Ui, p, tx| {
@@ -380,13 +390,13 @@ pub(super) fn volume(s: &Ui, w: &Watching) -> El {
             control(
                 "player-mute",
                 if level == 0.0 { &MUTED } else { &VOLUME },
-                if w.status.muted { "Unmute" } else { "Mute" },
+                if w.status.muted { tr("Unmute") } else { tr("Mute") },
                 46.0,
             )
             .on_press(|s: &mut Ui, tx: &mut Tx| s.toggle_mute(tx)),
         )
         .child(
-            slider("player-volume", "Volume", 96.0, (level / 100.0) as f32, 0.0, Vec::new())
+            slider("player-volume", tr("Volume"), 96.0, (level / 100.0) as f32, 0.0, Vec::new())
                 // It would keep left and right to itself, and with them the way to what is
                 // beside it. Keys and controllers have their own for the volume.
                 .focusable(false)
@@ -440,12 +450,12 @@ fn stepper(key: &str, name: &str, seconds: f64, step: fn(&mut Ui, f64)) -> El {
         .gap(8.0)
         .items_center()
         .child(text(name.to_owned()).font(font::META).color(white(0.72)).grow(1.0))
-        .child(press("less", "−", format!("{name}: earlier"), -1.0))
+        .child(press("less", "−", trf!("{name}: earlier", name = name), -1.0))
         .child(row().w(58.0).justify_center().child(text(time).font(font::TIME).color(white(1.0))))
-        .child(press("more", "+", format!("{name}: later"), 1.0))
+        .child(press("more", "+", trf!("{name}: later", name = name), 1.0))
 }
 
-fn line(key: String, label: String, on: bool) -> El {
+pub(super) fn line(key: String, label: String, on: bool) -> El {
     row()
         .key(if on { "menu-chosen".to_owned() } else { key })
         .role("menuitemradio")
@@ -467,9 +477,9 @@ fn line(key: String, label: String, on: bool) -> El {
 /// How far along the queue is, and what order it goes in.
 pub(super) fn queue_head(q: &Queue) -> El {
     let (glyph, repeat) = match q.repeat {
-        Repeat::Off => (&REPEAT, "Repeat: off"),
-        Repeat::All => (&REPEAT, "Repeat: all"),
-        Repeat::One => (&REPEAT_ONE, "Repeat: this one"),
+        Repeat::Off => (&REPEAT, tr("Repeat: off")),
+        Repeat::All => (&REPEAT, tr("Repeat: all")),
+        Repeat::One => (&REPEAT_ONE, tr("Repeat: this one")),
     };
     let lit = |button: El, on: bool| if on { button.fill(white(0.24)) } else { button };
     row()
@@ -478,8 +488,12 @@ pub(super) fn queue_head(q: &Queue) -> El {
         .pr(4.0)
         .gap(6.0)
         .items_center()
-        .child(text(format!("{} of {}", q.at + 1, q.items.len())).font(font::META).color(white(0.72)).grow(1.0))
-        .child(lit(control("queue-shuffle", &SHUFFLE, "Shuffle", 40.0), q.is_shuffled()).on_press(Ui::toggle_shuffle))
+        .child(
+            text(trf!("{n} of {all}", n = q.at + 1, all = q.items.len())).font(font::META).color(white(0.72)).grow(1.0),
+        )
+        .child(
+            lit(control("queue-shuffle", &SHUFFLE, tr("Shuffle"), 40.0), q.is_shuffled()).on_press(Ui::toggle_shuffle),
+        )
         .child(lit(control("queue-repeat", glyph, repeat, 40.0), q.repeat != Repeat::Off).on_press(Ui::cycle_repeat))
 }
 
@@ -499,7 +513,7 @@ pub(super) fn queue_lines(q: &Queue) -> Vec<El> {
                     s.jump_to(n, false, tx);
                 }
             });
-        let out = control(&format!("queue-out-{n}"), &CLOSE, "Take out of the queue", 38.0);
+        let out = control(&format!("queue-out-{n}"), &CLOSE, tr("Take out of the queue"), 38.0);
         row().h(44.0).items_center().child(pick).children((!now).then(|| {
             out.on_press(move |s: &mut Ui| {
                 s.take_out(n);
@@ -532,14 +546,15 @@ fn menu(s: &Ui, w: &Watching, which: Menu, room: Room) -> El {
     };
     let lines: Vec<El> = match which {
         Menu::Audio => {
-            let delay = stepper("audio-delay", "Sound delay", s.config.audio_delay, |s, by| s.delay_audio(by * 0.05));
+            let delay =
+                stepper("audio-delay", tr("Sound delay"), s.config.audio_delay, |s, by| s.delay_audio(by * 0.05));
             tracks(TrackKind::Audio).chain([delay]).collect()
         }
         Menu::Subtitles => {
             let none = !w.choices(TrackKind::Subtitle).iter().any(|c| c.selected);
-            let off = line("track-off".into(), "Off".into(), none)
+            let off = line("track-off".into(), tr("Off").into(), none)
                 .on_press(|s: &mut Ui| s.pick(TrackKind::Subtitle, Pick::None));
-            let delay = stepper("subtitle-delay", "Timing", w.subtitle_delay, |s, by| s.delay_subtitles(by * 0.1));
+            let delay = stepper("subtitle-delay", tr("Timing"), w.subtitle_delay, |s, by| s.delay_subtitles(by * 0.1));
             // Drawn into the picture, they can't be moved.
             let own = w.choices(TrackKind::Subtitle).iter().any(|c| c.selected && matches!(c.pick, Pick::Player(_)));
             std::iter::once(off).chain(tracks(TrackKind::Subtitle)).chain(own.then_some(delay)).collect()
@@ -562,10 +577,11 @@ fn menu(s: &Ui, w: &Watching, which: Menu, room: Room) -> El {
             Some(q) => std::iter::once(queue_head(q)).chain(queue_lines(q)).collect(),
             None => return el(),
         },
+        Menu::More => more::lines(s, w),
         Menu::Speed => SPEEDS
             .iter()
             .map(|&speed| {
-                let name = if speed == 1.0 { "Normal".into() } else { format!("{speed}×") };
+                let name = if speed == 1.0 { tr("Normal").into() } else { format!("{speed}×") };
                 line(format!("speed-{speed}"), name, (w.status.speed - speed).abs() < 0.01).on_press(
                     move |s: &mut Ui| {
                         s.video.with(|p| p.set_speed(speed));
@@ -579,7 +595,7 @@ fn menu(s: &Ui, w: &Watching, which: Menu, room: Room) -> El {
         .key("player-menu")
         .role("menu")
         .pin(None, None, Some(room.gutter), Some(88.0))
-        .w(if which == Menu::Queue { 400.0_f32 } else { 280.0 }.min(room.w - room.gutter * 2.0))
+        .w(if matches!(which, Menu::Queue | Menu::More) { 400.0_f32 } else { 280.0 }.min(room.w - room.gutter * 2.0))
         .max_h((room.h - 160.0).max(120.0))
         .padding(8.0)
         .radius(16.0)
@@ -596,13 +612,10 @@ fn failure(room: Room, why: &str) -> El {
         col()
             .w((room.w - 48.0).min(460.0))
             .gap(12.0)
-            .child(text("This can't be played").font(font::PAGE).color(white(1.0)).wrap())
+            .child(text(tr("This can't be played")).font(font::PAGE).color(white(1.0)).wrap())
             .child(text(why.to_owned()).font(font::BODY).color(white(0.78)).max_w(460.0).wrap())
-            .child(
-                row()
-                    .gap(10.0)
-                    .mt(8.0)
-                    .child(pill("retry", &RESTART, "Try again".into()).on_press(|s: &mut Ui, tx: &mut Tx| s.retry(tx))),
-            ),
+            .child(row().gap(10.0).mt(8.0).child(
+                pill("retry", &RESTART, tr("Try again").into()).on_press(|s: &mut Ui, tx: &mut Tx| s.retry(tx)),
+            )),
     )
 }

@@ -1,10 +1,11 @@
 //! The whole interface, driven like a user would, against the made-up server and a player that
 //! only remembers what it was told.
 
+use crate::manage::Thing;
 use crate::pad::Pad;
 use crate::state::{Page, Stage, Ui};
 use crate::video::Video;
-use jellyvision_core::{Account, Config, Dirs, Engine, SecretStore};
+use jellyvision_core::{Account, Command, Config, Dirs, Engine, SecretStore};
 use jellyvision_player::{
     Controls, Device, Media, Now, Phase, Player, Preferences, Press, Screen, Status, Track, TrackKind,
 };
@@ -171,9 +172,14 @@ impl Test {
             server_name: "Test".into(),
             user_id: "user1".into(),
             user_name: "demo".into(),
+            picture: None,
         };
-        let config =
-            Config { account: signed_in.then_some(account), reduced_motion: true, ..Config::load(&dirs.config) };
+        let config = Config {
+            account: signed_in.then_some(account),
+            reduced_motion: true,
+            language: "en".into(),
+            ..Config::load(&dirs.config)
+        };
         let player = Fake::default();
         let fake = Box::new(player.clone());
         let fake_screen = FakeScreen::default();
@@ -262,6 +268,54 @@ impl Test {
     fn pad(&mut self, pad: Pad) {
         self.rt.update(|ui, tx| ui.on_pad(pad, false, tx));
         self.pass(0.1);
+    }
+
+    /// Goes on with Tab until `key` has the focus, and presses it.
+    fn tab_to(&mut self, key: &str) {
+        for _ in 0..120 {
+            if self.focus() == key {
+                return self.press(Key::Enter);
+            }
+            self.press(Key::Tab);
+        }
+        panic!("Tab doesn't reach {key}; it is at {}", self.focus());
+    }
+
+    /// Moves about with a controller until `key` has the focus, and presses it.
+    fn steer_to(&mut self, key: &str) {
+        self.until(key, |t| t.has(key));
+        for _ in 0..60 {
+            let now = self.focus();
+            if now == key {
+                return self.pad(Pad::South);
+            }
+            let (Some(from), Some(to)) = (self.rect(&now), self.rect(key)) else {
+                self.pad(Pad::Down);
+                continue;
+            };
+            // Rows overlap when one stands beside the other.
+            let below = to[1] >= from[1] + from[3] - 1.0;
+            let above = to[1] + to[3] <= from[1] + 1.0;
+            let right = to[0] + to[2] / 2.0 > from[0] + from[2] / 2.0;
+            self.pad(match (below, above, right) {
+                (true, ..) => Pad::Down,
+                (_, true, _) => Pad::Up,
+                (.., true) => Pad::Right,
+                _ => Pad::Left,
+            });
+            self.pass(0.1);
+        }
+        panic!("a controller doesn't reach {key}; it is at {}", self.focus());
+    }
+
+    /// The dashboard, at one of its sections.
+    fn office(section: &str) -> Self {
+        let mut t = Self::home();
+        t.until("the way there", |t| t.has("rail-page-office"));
+        t.click("rail-page-office");
+        t.until("the dashboard", |t| t.says("Jellyfin 10.11"));
+        t.click(&format!("office-{section}"));
+        t
     }
 
     /// Moves about on the keyboard on screen until `key` has the focus, and presses it.
@@ -873,7 +927,7 @@ fn music_plays_below_the_pages_with_its_words_and_queue() {
 
     // Songs from the whole library, then a film, which takes over.
     t.click("part-Songs");
-    t.until("the songs", |t| t.has("song-1"));
+    t.until("the songs", |t| t.has("song-1") && !t.rt.state.shelf.as_ref().unwrap().syncing);
     t.click("song-1");
     let second = t.rt.state.shelf.as_ref().unwrap().cards[1].id.clone();
     t.until("the second", |t| song(t).as_ref() == Some(&second));
@@ -1423,4 +1477,729 @@ fn a_mouse_alone_signs_in_and_searches() {
     t.click("type-done");
     t.until("results", |t| t.rt.state.results.as_ref().is_some_and(|r| r.query == "si" && !r.items.is_empty()));
     assert!(!t.has("typing") && *t.rt.state.page() == Page::Search);
+}
+
+#[test]
+fn another_version_of_a_title_can_be_picked_before_and_while_it_plays() {
+    let mut t = Test::home();
+    t.rt.update(|ui, tx| ui.open(Page::Detail("movie00006".into()), tx));
+    t.until("the versions", |t| t.has("version") && t.has("play"));
+    assert!(t.says("4K") && t.says("Festival cut"));
+    t.click("version-Festival cut  ·  1080p H264 5.1");
+    t.click("play");
+    let source = |t: &Test| t.rt.state.watching.as_ref().and_then(|w| w.playback.as_ref()).map(|p| p.source.clone());
+    t.until("the small one", |t| source(t).as_deref() == Some("movie00006-small"));
+    t.player.set(|s| s.time = 1200.0);
+    t.until("the time", |t| t.rt.state.watching.as_ref().unwrap().status.time == 1200.0);
+
+    // By controller: into the menu, and up from the picture's line to the versions.
+    t.pad(Pad::Down);
+    t.until("the controls", |t| t.has("player-more"));
+    t.click("player-more");
+    t.until("the menu", |t| t.has("version-0") && t.has("version-1"));
+    t.click("version-0");
+    t.until("the large one", |t| source(t).as_deref() == Some("movie00006"));
+    assert_eq!(t.player.last(), "paused false");
+    assert!(t.player.did_last(4).contains(&"load at 1200".to_owned()), "{:?}", t.player.did_last(4));
+    assert_eq!(t.server.count("POST /Sessions/Playing/Stopped"), 0, "it is still the same sitting");
+}
+
+#[test]
+fn the_picture_can_be_fitted_and_the_player_says_how_it_plays() {
+    let mut t = Test::home();
+    t.play_next_up();
+    t.press(Key::Text("z".into()));
+    t.until("word of it", |t| t.says("Fill the screen"));
+    assert!(t.player.last().contains("fit: Fill"), "{}", t.player.last());
+    t.press(Key::Text("d".into()));
+    t.until("the details", |t| t.has("details"));
+    assert!(t.says("The original, as it is") && t.says("3840 × 2160"), "of the original");
+    t.press(Key::Text("d".into()));
+    t.pass(0.3);
+    assert!(!t.has("details"));
+
+    // Below what the file needs, the server converts it, and the panel says why.
+    t.press(Key::Escape);
+    t.rt.update(|ui, _| ui.configure(|c| c.quality = jellyvision_core::Quality::Low));
+    t.until("the page", |t| t.has("play"));
+    t.click("play");
+    t.until("playback", |t| t.rt.state.watching.as_ref().is_some_and(|w| w.status.phase == Phase::Playing));
+    t.click("player-more");
+    t.until("the menu", |t| t.has("player-details"));
+    t.click("player-details");
+    t.until("the details", |t| t.has("details"));
+    assert!(t.says("Converted by the server") && t.says("above the quality chosen in Settings"));
+    assert!(t.says("H264  ·  AAC  ·  8.0 Mbit/s"));
+}
+
+#[test]
+fn people_change_places_without_signing_out() {
+    let mut t = Test::home();
+    t.click("rail-account");
+    t.until("the accounts", |t| t.has("account-0"));
+    assert!(!t.has("account-1"));
+    t.click("account-new");
+    t.until("the way in", |t| t.has("sign-in-address"));
+    t.press(Key::Enter);
+    t.until("who there is", |t| t.has("user-user2"));
+    // She has no password, so picking her is all.
+    t.click("user-user2");
+    t.until("home", |t| t.has("rail-account") && t.has("play"));
+    assert!(t.says("Mia"));
+
+    // Back again with a controller alone, from the middle of a film.
+    t.pad(Pad::South);
+    t.until("playback", |t| t.rt.state.watching.as_ref().is_some_and(|w| w.status.phase == Phase::Playing));
+    t.pad(Pad::East);
+    t.until("the page", |t| t.has("rail-account"));
+    t.rt.update(|_, tx| tx.focus("rail-account", true));
+    t.pad(Pad::South);
+    t.until("the accounts", |t| t.has("account-1") && t.focus() == "account-0");
+    t.pad(Pad::South);
+    t.until("home", |t| t.rt.state.account.as_ref().is_some_and(|a| a.user_name == "demo") && t.has("play"));
+    assert_eq!(t.server.count("POST /Sessions/Logout"), 0);
+
+    // Signed out, the other one is still there to pick.
+    t.rt.update(|s, _| s.engine.send(jellyvision_core::Command::SignOut));
+    t.until("the accounts", |t| t.has("accounts-page"));
+    assert!(t.has("account-0") && !t.has("account-1"));
+    t.click("account-0");
+    t.until("home", |t| t.rt.state.account.as_ref().is_some_and(|a| a.user_name == "Mia"));
+}
+
+#[test]
+fn the_home_page_is_put_in_ones_own_order() {
+    let mut t = Test::home();
+    let rows = |t: &Test| t.rt.state.home.iter().flatten().map(jellyvision_core::HomeRow::id).collect::<Vec<_>>();
+    let before = rows(&t);
+    assert_eq!(before[..2], ["resume", "next"]);
+    t.rt.update(|s, tx| s.arrange_home(tx));
+    // With arrows alone: from the cross down to the first row, one along and pressed.
+    t.until("the dialog", |t| t.has("home-list") && t.focus() == "home-close");
+    t.rt.update(|_, tx| tx.focus("home-down-resume", true));
+    t.press(Key::Enter);
+    t.until("the first row in second place", |t| rows(t)[..2] == ["next", "resume"]);
+    assert_eq!(t.focus(), "home-down-resume", "the focus goes along with the row");
+    t.click("home-show-latest-library-movies");
+    t.until("one row fewer", |t| rows(t).len() == before.len() - 1);
+    t.press(Key::Escape);
+    t.until("the page", |t| !t.has("home-list"));
+
+    // It stays so, whatever the server sends next.
+    t.press(Key::Function(5));
+    t.pass(0.5);
+    assert_eq!(rows(&t)[..2], ["next", "resume"]);
+}
+
+#[test]
+fn a_letter_leads_to_where_it_begins() {
+    let mut t = Test::home();
+    t.click("rail-page-library-library-movies");
+    t.until("all films", |t| t.rt.state.shelf.as_ref().is_some_and(|s| s.cards.len() == 300 && !s.syncing));
+    t.pass(0.2);
+    let first = |t: &Test, letter: char| {
+        let shelf = t.rt.state.shelf.as_ref().unwrap();
+        let at = shelf.letters.iter().find(|l| l.0 == letter).unwrap().1;
+        assert!(shelf.cards[at].name.starts_with(letter), "{}", shelf.cards[at].name);
+        shelf.cards[at].id.clone()
+    };
+    t.click("letter-P");
+    let p = first(&t, 'P');
+    t.until("the first with P", |t| t.rect(&p).is_some_and(|r| (0.0..60.0).contains(&r[1])));
+
+    // The keyboard goes straight to the title.
+    t.press(Key::Text("h".into()));
+    let h = first(&t, 'H');
+    t.until("the first with H", |t| t.rect(&h).is_some_and(|r| (0.0..60.0).contains(&r[1])));
+
+    // A controller gets to the letters by going right.
+    t.rt.update(move |_, tx| tx.focus(h, true));
+    for _ in 0..12 {
+        t.pad(Pad::Right);
+    }
+    t.pass(0.1);
+    assert!(t.focus().starts_with("letter-"), "{}", t.focus());
+
+    t.rt.update(|s, tx| tx.scroll_to_instant(s.page().key(), 0.0, 0.0));
+    t.pass(0.1);
+    t.click("filters");
+    t.click("studio-Northlight");
+    t.until("one studio's films", |t| t.rt.state.shelf.as_ref().is_some_and(|s| s.cards.len() == 60));
+}
+
+/// The photo or page that is open, and how many there are.
+fn leaf(t: &Test) -> Option<(String, usize)> {
+    t.rt.state.leafing.as_ref().map(|l| (l.item().id.clone(), l.at))
+}
+
+#[test]
+fn photos_open_over_their_library_and_are_leafed_through() {
+    let mut t = Test::home();
+    t.click("rail-page-library-library-photos");
+    t.until("photos", |t| t.has("photo0040") && !t.rt.state.shelf.as_ref().unwrap().syncing);
+    assert!(!t.has("photoalbum0"), "albums have a page of their own");
+    let order: Vec<String> = t.rt.state.shelf.as_ref().unwrap().cards.iter().map(|c| c.id.clone()).collect();
+    let at = order.iter().position(|id| id == "photo0001").unwrap();
+    t.show("photo0001");
+    t.click("photo0001");
+    assert_eq!(leaf(&t).map(|l| l.0).as_deref(), Some("photo0001"));
+    t.until("the picture", |t| t.has(&format!("leaf-photo0001-{}", leaf(t).unwrap().1)));
+    t.press(Key::Right);
+    let next = leaf(&t).unwrap().0;
+    let photos: Vec<&String> = order.iter().filter(|id| id.starts_with("photo")).collect();
+    let place = photos.iter().position(|id| *id == "photo0001").unwrap();
+    assert_eq!(&next, photos[place + 1], "{at}");
+    t.press(Key::Left);
+    t.press(Key::End);
+    assert_eq!(leaf(&t).unwrap().1, photos.len() - 1);
+    t.press(Key::Right);
+    assert_eq!(leaf(&t).unwrap().1, photos.len() - 1, "there is nothing after the last");
+    t.press(Key::Home);
+    assert_eq!(leaf(&t).unwrap().1, 0);
+
+    // Enlarged, the arrows move the picture, and only at its edge on to the next.
+    t.until("the first", |t| t.has(&format!("leaf-{}-0", leaf(t).unwrap().0)));
+    for _ in 0..3 {
+        t.press(Key::Text("+".into()));
+    }
+    let wide = |t: &Test| t.rect(&format!("leaf-{}-0", leaf(t).unwrap().0)).unwrap()[2];
+    assert!(wide(&t) > 1280.0, "{}", wide(&t));
+    t.press(Key::Right);
+    assert_eq!(leaf(&t).unwrap().1, 0);
+    for _ in 0..20 {
+        t.press(Key::Right);
+    }
+    assert!(leaf(&t).unwrap().1 > 0);
+
+    // What the camera wrote down, and the heart.
+    t.press(Key::Text("d".into()));
+    t.until("the camera", |t| t.says("NIKON D750") && t.says("1/250 s"));
+    let loved = leaf(&t).unwrap().0;
+    t.press(Key::Text("h".into()));
+    t.until("the mark", |t| {
+        t.server.is_favorite(&loved) && t.rt.state.leafing.as_ref().unwrap().item().user_data.is_favorite
+    });
+    t.press(Key::Escape);
+    assert!(leaf(&t).is_none() && *t.rt.state.page() == Page::Library("library-photos".into()));
+
+    // Only what suits photos can be chosen among.
+    assert!(!t.has("sort-Rating") && !t.has("filter-Watched"));
+    t.click("part-Albums");
+    t.until("the albums", |t| t.has("photoalbum0") && !t.has("photo0001"));
+    t.click("photoalbum0");
+    t.until("the album", |t| t.has("title:photo0000"));
+    assert!(!t.has("watched") && !t.has("cast"), "nobody ticks off albums");
+}
+
+#[test]
+fn a_slideshow_goes_on_by_itself_and_starts_over() {
+    let mut t = Test::home();
+    t.rt.update(|ui, tx| ui.open(Page::Detail("photoalbum0".into()), tx));
+    t.until("the album", |t| t.has("title:photo0000") && t.has("play"));
+    t.click("play");
+    assert_eq!(leaf(&t).unwrap().1, 0);
+    assert!(t.rt.state.leafing.as_ref().unwrap().slide.is_some());
+    t.until("the next one's picture", |t| t.server.count("GET /Items/photo0001/Images") > 0);
+    t.pass(1.0);
+    assert!(!t.has("leaf-top"), "nothing lies over the pictures");
+    t.until("the second", |t| leaf(t).unwrap().1 == 1);
+    t.press(Key::End);
+    let last = leaf(&t).unwrap().1;
+    t.until("the first again", |t| leaf(t).unwrap().1 == 0 && last > 1);
+    t.press(Key::Text(" ".into()));
+    assert!(t.rt.state.leafing.as_ref().unwrap().slide.is_none());
+}
+
+#[test]
+fn photos_with_a_controller_alone_and_with_a_mouse_alone() {
+    let mut t = Test::home();
+    while *t.rt.state.page() != Page::Library("library-photos".into()) {
+        t.pad(Pad::RightShoulder);
+    }
+    t.until("photos", |t| t.has("photo0040") && !t.rt.state.shelf.as_ref().unwrap().syncing);
+    for _ in 0..12 {
+        if t.focus().starts_with("photo0") {
+            break;
+        }
+        t.pad(if t.focus().starts_with("rail-") { Pad::Right } else { Pad::Down });
+    }
+    let first = t.focus();
+    assert!(first.starts_with("photo0"), "{first}");
+    t.pad(Pad::South);
+    let start = leaf(&t).unwrap().1;
+    t.pad(Pad::Right);
+    t.pad(Pad::RightShoulder);
+    assert_eq!(leaf(&t).unwrap().1, start + 2);
+    t.pad(Pad::RightTrigger);
+    assert!(t.rt.state.leafing.as_ref().unwrap().zoom > 1.0);
+    t.pad(Pad::LeftTrigger);
+    t.pad(Pad::North);
+    assert!(t.has("leaf-about"));
+    t.pad(Pad::North);
+    t.pad(Pad::Start);
+    assert!(t.rt.state.leafing.as_ref().unwrap().slide.is_some());
+    t.pad(Pad::Start);
+    t.pad(Pad::South);
+    t.until("a button", |t| t.focus() == "leaf-next");
+    t.pad(Pad::South);
+    assert_eq!(leaf(&t).unwrap().1, start + 3);
+    let here = leaf(&t).unwrap().0;
+    t.pad(Pad::East);
+    assert!(leaf(&t).is_none());
+    t.until("the photo it ended on", |t| t.focus() == here);
+
+    t.click(&here);
+    t.until("the picture", |t| t.has(&format!("leaf-{here}-{}", start + 3)));
+    t.click("leaf-next");
+    assert_eq!(leaf(&t).unwrap().1, start + 4);
+    // A pull to the side turns back.
+    t.rt.pointer_move(400.0, 400.0);
+    t.rt.pointer_down(400.0, 400.0);
+    for x in 1..=10 {
+        t.rt.pointer_move(400.0 + x as f32 * 40.0, 400.0);
+        t.pass(0.02);
+    }
+    t.rt.pointer_up(800.0, 400.0);
+    t.pass(0.1);
+    assert_eq!(leaf(&t).unwrap().1, start + 3);
+    t.rt.wheel_event(rune::WheelEvent::new(0.0, 240.0).at(640.0, 400.0));
+    t.pass(0.1);
+    assert!(t.rt.state.leafing.as_ref().unwrap().zoom > 1.2);
+    t.press(Key::Function(1));
+    assert!(t.has("help") && t.says("Slideshow") && !t.says("Next subtitles"), "only what can be done here");
+    t.press(Key::Escape);
+    t.click("leaf-close");
+    assert!(leaf(&t).is_none());
+}
+
+#[test]
+fn a_comic_is_read_page_by_page_and_goes_on_where_it_was_left() {
+    let mut t = Test::home();
+    t.click("rail-page-library-library-books");
+    t.until("books", |t| t.has("book1") && t.says("10 titles"));
+    t.click("book1");
+    t.until("its page", |t| t.has("play") && t.says("Read"));
+    assert!(!t.has("cast"));
+    t.click("play");
+    t.until("the first page", |t| t.has("leaf-book1-0"));
+    t.press(Key::Right);
+    t.press(Key::PageDown);
+    t.until("the third page", |t| t.has("leaf-book1-2"));
+    // A click on the right side of a page turns it, as does one on the left.
+    for (x, page) in [(1200.0, 3), (60.0, 2)] {
+        t.rt.pointer_move(x, 400.0);
+        t.rt.pointer_down(x, 400.0);
+        t.rt.pointer_up(x, 400.0);
+        t.pass(0.6);
+        assert_eq!(leaf(&t).unwrap().1, page);
+    }
+    t.press(Key::Text("5".into()));
+    assert_eq!(leaf(&t).unwrap().1, 11);
+    t.press(Key::Escape);
+    t.until("the place", |t| t.server.position("book1") == 110_000);
+    t.until("the way back in", |t| t.says("46 %"));
+    t.click("play");
+    t.until("the same page", |t| t.has("leaf-book1-11"));
+    t.pad(Pad::RightShoulder);
+    assert_eq!(leaf(&t).unwrap().1, 21);
+    t.press(Key::End);
+    t.press(Key::Right);
+    assert_eq!(leaf(&t).unwrap().1, 23);
+    t.press(Key::Escape);
+    t.until("the tick", |t| t.server.is_played("book1") && t.server.position("book1") == 0);
+}
+
+#[test]
+fn a_book_of_text_is_read_chapter_by_chapter() {
+    let mut t = Test::home();
+    t.rt.update(|ui, tx| ui.open(Page::Detail("book0".into()), tx));
+    t.until("its page", |t| t.has("play"));
+    t.click("play");
+    t.until("the first chapter", |t| t.has("read-0") && t.says("The Boat") && t.says("eleven nights"));
+    let at = |t: &Test| t.rt.scroll_offset_f64("read-0").map_or(0.0, |o| o.1);
+    t.press(Key::Right);
+    t.pass(1.0);
+    let page = at(&t);
+    assert!(page > 400.0, "{page}");
+    t.press(Key::Down);
+    t.pass(1.0);
+    assert!(at(&t) > page && at(&t) < page + 200.0);
+    t.until("the share read", |t| t.rt.state.reading.as_ref().unwrap().share > 0.02);
+
+    // At its end comes the next chapter, and back leads to where that one ended.
+    for _ in 0..12 {
+        if t.has("read-1") {
+            break;
+        }
+        t.press(Key::Text(" ".into()));
+        t.pass(0.8);
+    }
+    t.until("the second chapter", |t| t.has("read-1") && t.says("Wind the clock."));
+    t.press(Key::PageUp);
+    t.until("the first one's end", |t| t.has("read-0") && at(t) > page);
+
+    // With a controller, by the list of chapters.
+    t.pad(Pad::North);
+    t.until("the contents", |t| t.has("contents") && t.focus() == "contents-0");
+    t.pad(Pad::Down);
+    t.pad(Pad::Down);
+    t.pad(Pad::South);
+    t.until("the third chapter", |t| t.has("read-2") && !t.has("contents"));
+    let before = t.rt.state.config.reading_size;
+    t.pad(Pad::RightTrigger);
+    assert!(t.rt.state.config.reading_size > before);
+    t.pad(Pad::RightShoulder);
+    t.until("the fourth", |t| t.has("read-3"));
+    let share = t.rt.state.reading.as_ref().unwrap().share;
+    t.pad(Pad::East);
+    assert!(t.rt.state.reading.is_none());
+    t.until("the place", |t| t.server.position("book0") > 5_000_000);
+    assert!(share > 0.0);
+    t.until("the way back in", |t| t.says("Continue  ·  6"));
+    t.click("play");
+    t.until("the fourth again", |t| t.has("read-3"));
+
+    // With a mouse to the last page, and out.
+    t.click("read-contents");
+    t.click("contents-4");
+    t.until("the last chapter", |t| t.has("read-4"));
+    t.pass(0.3);
+    for _ in 0..20 {
+        t.rt.wheel(640.0, 400.0, -600.0);
+        t.pass(0.2);
+    }
+    t.click("read-done");
+    t.until("the tick", |t| t.server.is_played("book0"));
+}
+
+#[test]
+fn a_book_that_cannot_be_read_says_why() {
+    let mut t = Test::home();
+    t.rt.update(|ui, tx| ui.open(Page::Detail("book3".into()), tx));
+    t.until("its page", |t| t.has("play"));
+    t.click("play");
+    t.until("the reason", |t| t.says("MOBI files can't be read here"));
+    t.server.allow_downloads(false);
+    t.rt.update(|ui, tx| ui.open(Page::Detail("book0".into()), tx));
+    t.until("the other's page", |t| t.has("play") && !t.says("MOBI"));
+    t.click("play");
+    t.until("the reason", |t| t.says("doesn't let this account have files"));
+}
+
+#[test]
+fn a_recorded_book_plays_like_music() {
+    let mut t = Test::home();
+    t.click("rail-page-library-library-books");
+    t.until("books", |t| t.has("audiobook0"));
+    t.click("part-Audiobooks");
+    t.until("only those", |t| t.has("audiobook0") && !t.has("book1"));
+    t.click("audiobook0");
+    t.until("its page", |t| t.has("play") && t.rt.state.detail.is_some());
+    t.click("play");
+    t.until("the bar", |t| t.has("music-bar") && t.player.last().starts_with("load"));
+    assert_eq!(*t.rt.state.page(), Page::Detail("audiobook0".into()));
+}
+
+#[test]
+fn the_dashboard_is_for_those_who_run_the_server() {
+    let mut t = Test::office("Users");
+    t.until("the users", |t| t.has("user-user2"));
+    t.server.set_administrator(false);
+    t.rt.state.engine.send(Command::Refresh);
+    t.until("home", |t| *t.rt.state.page() == Page::Home && !t.has("rail-page-office"));
+}
+
+#[test]
+fn a_user_is_added_and_changed_with_the_keyboard_alone() {
+    let mut t = Test::home();
+    t.until("the way there", |t| t.has("rail-page-office"));
+    t.tab_to("rail-page-office");
+    t.until("the dashboard", |t| t.says("Jellyfin 10.11"));
+    t.tab_to("office-Users");
+    t.until("the users", |t| t.has("user-user2"));
+    t.tab_to("user-add");
+    t.until("the question", |t| t.focus() == "asked");
+    // Names are for one user each.
+    t.type_text("mia");
+    t.press(Key::Enter);
+    t.until("why not", |t| t.says("has this name already"));
+    for _ in 0..3 {
+        t.press(Key::Backspace);
+    }
+    t.type_text("Noor");
+    t.press(Key::Enter);
+    t.until("the next question", |t| t.says("Password for Noor") && t.focus() == "asked");
+    t.type_text("abc");
+    assert!(!t.says("abc"), "nobody else should read it");
+    t.press(Key::Enter);
+    t.until("the new user", |t| t.server.look("Users").as_array().unwrap().iter().any(|u| u["Name"] == "Noor"));
+
+    t.until("no dialog", |t| !t.rt.state.has_dialog());
+    t.tab_to("user-user2");
+    t.until("Mia's page", |t| t.has("field-/IsDisabled"));
+    t.tab_to("field-/IsDisabled");
+    t.tab_to("field-/MaxActiveSessions");
+    t.until("the question", |t| t.focus() == "asked");
+    t.type_text("x");
+    t.press(Key::Enter);
+    t.until("why not", |t| t.says("isn't a number"));
+    t.press(Key::Backspace);
+    t.press(Key::Backspace);
+    t.type_text("3");
+    t.press(Key::Enter);
+    let policy = |t: &Test| t.server.look("Users")[1]["Policy"].clone();
+    assert_eq!(policy(&t)["IsDisabled"], false, "only once it is saved");
+    t.tab_to("save");
+    t.until("it on the server", |t| policy(t)["IsDisabled"] == true && policy(t)["MaxActiveSessions"] == 3);
+    assert_eq!(policy(&t)["SomethingNewer"], 7, "what isn't known here stays");
+    t.until("no more to save", |t| !t.has("save"));
+}
+
+#[test]
+fn nobody_locks_themselves_out() {
+    let mut t = Test::office("Users");
+    t.until("the users", |t| t.has("user-user1"));
+    t.click("user-user1");
+    t.until("one's own page", |t| t.has("field-/EnableMediaPlayback"));
+    assert!(!t.has("field-/IsAdministrator") && !t.has("field-/IsDisabled") && !t.has("user-remove"));
+}
+
+#[test]
+fn a_library_is_made_with_a_controller_alone() {
+    let mut t = Test::home();
+    t.until("the way there", |t| t.has("rail-page-office"));
+    t.pad(Pad::Left);
+    t.steer_to("rail-page-office");
+    t.until("the dashboard", |t| t.says("Jellyfin 10.11"));
+    t.steer_to("office-Libraries");
+    t.steer_to("library-add");
+    t.until("the dialog", |t| t.focus() == "library-name");
+    t.pad(Pad::South);
+    t.until("the question", |t| t.has("asking"));
+    t.until("the question", |t| t.focus() == "asked");
+    t.pad(Pad::South);
+    t.until("the keyboard", |t| t.focus().starts_with("type-"));
+    t.type_on_screen("type-1-4");
+    t.type_on_screen("type-1-7");
+    t.pad(Pad::Start);
+    t.until("the name", |t| !t.has("asking") && t.focus() == "library-folder");
+    t.pad(Pad::South);
+    t.until("the drives", |t| t.has("folder-0") && t.focus() == "folder-0");
+    t.pad(Pad::South);
+    t.until("the drive", |t| t.has("folder-2") && t.focus() == "folder-use");
+    t.steer_to("folder-2");
+    t.until("the folder", |t| t.focus() == "folder-use" && t.has("folder-5"));
+    t.pad(Pad::South);
+    t.until("the way on", |t| !t.has("picking") && t.has("library-create"));
+    t.steer_to("library-create");
+    let made = |t: &Test| {
+        let all = t.server.look("Library/VirtualFolders");
+        all.as_array().unwrap().iter().find(|l| l["CollectionType"] == "movies" && l["Name"] != "Films").cloned()
+    };
+    t.until("the library", |t| made(t).is_some());
+    assert_eq!(made(&t).unwrap()["Locations"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn with_a_mouse_things_are_asked_for_twice_before_they_go() {
+    let mut t = Test::office("Devices");
+    t.until("the devices", |t| t.has("device-remove-0"));
+    let devices = |t: &Test| t.server.look("Devices")["Items"].as_array().unwrap().len();
+    let before = devices(&t);
+    t.click("device-remove-0");
+    t.until("the question", |t| t.has("sure-yes"));
+    t.click("sure-no");
+    t.until("no question", |t| !t.has("sure"));
+    assert_eq!(devices(&t), before);
+    t.click("device-remove-0");
+    t.until("the question", |t| t.has("sure-yes"));
+    t.click("sure-yes");
+    t.until("one less", |t| devices(t) == before - 1);
+
+    t.click("office-Tasks");
+    t.until("the tasks", |t| t.has("task-optimise"));
+    t.click("task-optimise");
+    t.until("its page", |t| t.has("time-new"));
+    t.click("time-new");
+    t.click("time-kind-Every week");
+    t.click("time-day-Sunday");
+    t.click("time-later");
+    t.click("time-add");
+    t.until("when", |t| t.says("Every Sunday at 03:30"));
+    t.click("time-remove-0");
+    t.until("no more", |t| !t.has("time-0"));
+    t.click("task-run");
+    t.until("it at work", |t| t.says("Running"));
+}
+
+#[test]
+fn a_plugins_settings_are_asked_for_by_what_they_are() {
+    let mut t = Test::office("Plugins");
+    t.until("the plugins", |t| t.has("plugin-plugin-tmdb"));
+    t.click("plugin-plugin-tmdb");
+    t.until("its settings", |t| t.has("field-/TmdbApiKey"));
+    assert!(t.says("One more setting can only be changed"));
+    t.click("field-/IncludeAdult");
+    t.click("field-/TmdbApiKey");
+    t.until("the question", |t| t.focus() == "asked");
+    t.type_text("made-up");
+    t.click("asked-done");
+    // Going away doesn't lose what wasn't saved.
+    t.press(Key::Escape);
+    t.until("the plugins", |t| t.has("office-Plugins"));
+    t.click("plugin-plugin-tmdb");
+    t.until("still to be saved", |t| t.has("save"));
+    assert!(!t.says("made-up"));
+    let before = t.server.look("Plugins/plugin-tmdb/Configuration");
+    t.click("save");
+    let now = |t: &Test| t.server.look("Plugins/plugin-tmdb/Configuration");
+    t.until("it saved", |t| now(t)["TmdbApiKey"] == "made-up" && now(t)["IncludeAdult"] == true);
+    assert_eq!(now(&t)["Nested"], before["Nested"]);
+}
+
+#[test]
+fn every_page_of_the_dashboard_can_be_shown() {
+    let mut t = Test::home();
+    t.until("the way there", |t| t.has("rail-page-office"));
+    t.click("rail-page-office");
+    t.until("the dashboard", |t| t.says("Jellyfin 10.11"));
+    let sections = [
+        ("Users", "user-user1"),
+        ("Libraries", "library-add"),
+        ("Tasks", "task-scan"),
+        ("Plugins", "packages"),
+        ("Devices", "device-0"),
+        ("Keys", "key-add"),
+        ("Server", "area-network"),
+        ("Activity", "activity-1"),
+        ("Logs", "log-log_20261225.log"),
+    ];
+    for (section, shows) in sections {
+        t.click(&format!("office-{section}"));
+        t.until(section, |t| t.has(shows));
+    }
+    let log = "log_20261225.log".to_owned();
+    let of = [
+        (Thing::Log(log), "piece-0"),
+        (Thing::Packages, "source-0"),
+        (Thing::Area(String::new()), "field-/ServerName"),
+        (Thing::Area("encoding".into()), "field-/HardwareAccelerationType"),
+        (Thing::Area("network".into()), "field-/EnableRemoteAccess"),
+        (Thing::Area("branding".into()), "field-/LoginDisclaimer"),
+        (Thing::Area("livetv".into()), "tuner-0"),
+    ];
+    for (thing, shows) in of {
+        t.rt.update(|ui, tx| ui.open(Page::Of(thing.clone()), tx));
+        t.until(shows, |t| t.has(shows));
+    }
+}
+
+/// What is on screen without having asked for its translation, though it has one.
+fn unasked(t: &Test, known: &std::collections::BTreeMap<String, bool>, out: &mut std::collections::BTreeSet<String>) {
+    for e in t.rt.elements().iter().filter(|e| !e.exiting) {
+        for said in [&e.text, &e.label].into_iter().flatten() {
+            for part in said.split("  ·  ").filter(|p| p.chars().any(char::is_alphabetic) && !p.contains('‹')) {
+                // Values from the server have the same words here and there.
+                if known.contains_key(part) || std::env::var_os("UNASKED").is_some() {
+                    out.insert(format!("{part}  ({})", t.rt.state.page().key()));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_text_asks_for_its_translation() {
+    let known = crate::lang::texts::texts();
+    let mut t = Test::home();
+    t.until("the way there", |t| t.has("rail-page-office"));
+    crate::lang::speak_marked(known.keys().cloned());
+    let mut found = std::collections::BTreeSet::new();
+    let of = |thing: Thing| Page::Of(thing);
+    let pages = [
+        Page::Home,
+        Page::Search,
+        Page::Settings,
+        Page::Live,
+        Page::Library("library-movies".into()),
+        Page::Library("library-music".into()),
+        Page::Library("library-photos".into()),
+        Page::Library("library-books".into()),
+        Page::Detail("movie00006".into()),
+        Page::Detail("series001".into()),
+        Page::Detail("series001s1e2".into()),
+        Page::Detail("book0".into()),
+        Page::Office,
+        of(Thing::User("user2".into())),
+        of(Thing::Task("scan".into())),
+        of(Thing::Plugin("plugin-tmdb".into())),
+        of(Thing::Packages),
+        of(Thing::Area(String::new())),
+        of(Thing::Area("encoding".into())),
+        of(Thing::Area("network".into())),
+        of(Thing::Area("branding".into())),
+        of(Thing::Area("livetv".into())),
+    ];
+    for page in pages {
+        t.rt.update(|ui, tx| ui.open(page.clone(), tx));
+        t.pass(0.2);
+        // Once what the server says is there.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(150) {
+            t.rt.frame(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        unasked(&t, &known, &mut found);
+        if page == Page::Office {
+            for section in ["Users", "Libraries", "Tasks", "Plugins", "Devices", "Keys", "Server", "Activity", "Logs"] {
+                t.click(&format!("office-{section}"));
+                t.pass(0.2);
+                std::thread::sleep(Duration::from_millis(60));
+                t.pass(0.2);
+                unasked(&t, &known, &mut found);
+            }
+        }
+    }
+    t.press(Key::Function(1));
+    t.pass(0.3);
+    unasked(&t, &known, &mut found);
+    t.press(Key::Escape);
+    // Questions, menus and the player.
+    t.rt.update(|ui, tx| ui.open(Page::Office, tx));
+    for (section, button, close) in [
+        ("Libraries", "library-add", "founding-close"),
+        ("Users", "user-add", "asking-close"),
+        ("Devices", "device-remove-0", "sure-close"),
+    ] {
+        t.click(&format!("office-{section}"));
+        t.until(button, |t| t.has(button));
+        t.click(button);
+        t.pass(0.3);
+        unasked(&t, &known, &mut found);
+        t.click(close);
+        t.pass(0.3);
+    }
+    t.rt.update(|ui, tx| ui.open(Page::Detail("movie00006".into()), tx));
+    t.until("its page", |t| t.has("play"));
+    for button in ["playlist", "device"] {
+        if t.has(button) {
+            t.click(button);
+            t.pass(0.3);
+            unasked(&t, &known, &mut found);
+            t.press(Key::Escape);
+        }
+    }
+    t.click("play");
+    t.until("playback", |t| t.rt.state.watching.as_ref().is_some_and(|w| w.status.phase == Phase::Playing));
+    for key in ["i", "q", "a", "s"] {
+        t.press(Key::Text(key.into()));
+        t.pass(0.3);
+        unasked(&t, &known, &mut found);
+    }
+    // The server names its libraries, and what is in them, in the same words.
+    let named =
+        ["Films", "Series", "Music", "Photos", "Books", "Playlists", "Live TV", "General", "Library", "Subtitles"];
+    let tracks = ["English", "German"];
+    found.retain(|f| !named.iter().chain(&tracks).any(|n| f.starts_with(&format!("{n}  ("))));
+    assert!(found.is_empty(), "these are shown in English only: {found:#?}");
 }

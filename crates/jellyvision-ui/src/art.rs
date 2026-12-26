@@ -49,6 +49,28 @@ impl Art {
         None
     }
 
+    /// The same, or while it isn't there yet, another size of it.
+    pub fn best(&self, engine: &Engine, image: &ImageRef, frame: u64) -> Option<Image> {
+        if let Some(ready) = self.get(engine, image, frame) {
+            return Some(ready);
+        }
+        let mut images = self.images.borrow_mut();
+        let same = |i: &ImageRef| (&i.item, &i.kind, &i.tag) == (&image.item, &image.kind, &image.tag);
+        let ready = images.iter_mut().filter(|(i, e)| same(i) && matches!(e.state, State::Ready(..)));
+        let (_, entry) = ready.max_by_key(|(i, _)| i.width)?;
+        entry.used = frame;
+        if let State::Ready(image, _) = &entry.state { Some(image.clone()) } else { None }
+    }
+
+    /// A picture from elsewhere, that nobody here keeps.
+    pub fn decode(&self, data: &[u8]) -> Image {
+        self.cache.load(data)
+    }
+
+    pub fn pixels(&self, w: u32, h: u32, data: &[u8]) -> Image {
+        self.cache.rgba(w, h, data)
+    }
+
     pub fn is_settled(&self, image: &ImageRef) -> bool {
         matches!(self.images.borrow().get(image), Some(Entry { state: State::Ready(..) | State::Missing, .. }))
     }
@@ -79,7 +101,7 @@ impl Art {
             if let State::Decoding(image) = &entry.state {
                 if image.error().is_some() {
                     entry.state = State::Missing;
-                } else if image.is_ready() {
+                } else if is_ready(image) {
                     let bytes = image.size().map_or(0, |[w, h]| u64::from(w) * u64::from(h) * 4);
                     entry.state = State::Ready(image.clone(), bytes);
                     changed = true;
@@ -110,9 +132,19 @@ impl Art {
     }
 }
 
+/// Tests have no graphics card for the pictures to be on, so there decoded is ready.
+pub fn is_ready(image: &Image) -> bool {
+    if cfg!(test) { image.size().is_some() } else { image.is_ready() }
+}
+
 fn image(item: &str, kind: ImageKind, tag: &str, width: f32) -> ImageRef {
     let width = WIDTHS.into_iter().find(|w| *w as f32 >= width * 0.9).unwrap_or(3840);
     ImageRef { item: item.into(), kind, tag: tag.into(), width }
+}
+
+/// Of a person with an account.
+pub fn person(id: &str, tag: Option<&str>) -> Option<ImageRef> {
+    tag.map(|tag| image(id, ImageKind::User, tag, 240.0))
 }
 
 /// The sheet with the small picture of a moment, and where in the sheet that is.

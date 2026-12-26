@@ -1,5 +1,5 @@
 /// Why a request failed, split by what the app does about it.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ApiError {
     /// The server can't be reached or took too long: keep showing cached data and try again later.
     #[error("The server can't be reached")]

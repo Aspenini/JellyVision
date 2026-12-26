@@ -3,15 +3,19 @@ mod detail;
 pub(crate) use detail::gathers;
 mod home;
 mod library;
+pub(crate) use library::{item_of, letters};
 pub(crate) mod live;
+mod more;
 mod music;
 mod player;
-pub(crate) use player::SPEEDS;
+pub(crate) use more::PICTURES;
+pub(crate) use player::{SPEEDS, control, white};
 mod search;
 mod settings;
 mod sign_in;
 
 use crate::icons::*;
+use crate::lang::tr;
 use crate::parts::Room;
 use crate::state::{Page, Stage, Ui, dimmed};
 use crate::theme::font;
@@ -31,6 +35,7 @@ pub(crate) fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     if music.is_some() {
         room.bar = music::BAR;
     }
+    s.room.set(room);
     s.density.set(cx.env().scale);
     s.in_front.set(cx.window_focused());
 
@@ -43,7 +48,16 @@ pub(crate) fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         }
         (Some(w), _) if s.listening => root.child(music::full(s, w, room)),
         (_, Stage::Starting) => root,
+        (_, Stage::SignIn) if s.picking_account() => root.child(crate::who::page(s, room)),
         (_, Stage::SignIn) => root.child(sign_in::view(s, room)),
+        (_, Stage::Browsing) if s.leafing.is_some() => {
+            let full = cx.is_full_screen();
+            root.children(s.leafing.as_ref().map(|l| crate::leaf::view(s, room, l, full)))
+        }
+        (_, Stage::Browsing) if s.reading.is_some() => {
+            let full = cx.is_full_screen();
+            root.children(s.reading.as_ref().map(|r| crate::read::view(s, room, r, full)))
+        }
         (_, Stage::Browsing) => {
             let page = match s.page() {
                 Page::Home => home::view(s, room),
@@ -52,6 +66,7 @@ pub(crate) fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 Page::Search => search::view(s, room),
                 Page::Live => live::view(s, room),
                 Page::Settings => settings::view(s, room),
+                Page::Office | Page::Of(_) => crate::manage::view(s, room),
             };
             let enter = Transition::opacity().combined(Transition::offset(0.0, 10.0));
             let page = page.transition(Transition::asymmetric(enter, Transition::opacity()));
@@ -62,6 +77,9 @@ pub(crate) fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 .children(crate::together::chip(s, room))
                 .children(s.adding.as_ref().map(|a| add_to::view(s, room, a)))
                 .children(live::open_dialog(s, room))
+                .children(s.arranging.then(|| home::dialog(s, room)))
+                .children(s.switching.then(|| crate::who::dialog(s, room)))
+                .children(crate::manage::dialogs(s, room))
                 .children(s.casting.as_ref().map(|c| crate::remote::dialog(s, room, c)))
                 .children(s.meeting.as_ref().map(|m| crate::together::dialog(s, room, m)))
         }
@@ -77,7 +95,7 @@ pub(crate) fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
 }
 
 /// A page that scrolls, remembering where it was and dimming its scenery on the way down.
-fn scroller(s: &Ui, room: Room, key: String) -> El {
+pub(crate) fn scroller(s: &Ui, room: Room, key: String) -> El {
     let (scrolls, scenery, name) = (s.scrolls.clone(), s.scenery.clone(), key.clone());
     col()
         .key(key)
@@ -95,38 +113,48 @@ fn scroller(s: &Ui, room: Room, key: String) -> El {
 
 /// Where the rail leads, in its order.
 pub(crate) fn places(s: &Ui) -> Vec<(Page, &'static Icon, String)> {
-    let mut places: Vec<(Page, &'static Icon, String)> = vec![(Page::Home, &HOME, "Home".into())];
+    let mut places: Vec<(Page, &'static Icon, String)> = vec![
+        (Page::Home, &HOME, tr("Home").into()),
+        // Before the libraries, which may be more than fit.
+        (Page::Search, &SEARCH, tr("Search").into()),
+    ];
     places.extend(s.libraries.iter().filter_map(|l| {
         let glyph = match l.collection_type.as_deref() {
-            Some("movies" | "homevideos" | "musicvideos") => &FILM,
+            Some("movies" | "musicvideos") => &FILM,
+            Some("homevideos" | "photos") => &PHOTO,
+            Some("books") => &BOOK,
             Some("tvshows") => &SERIES,
             Some("boxsets") | None => &FOLDER,
             Some("playlists") => &PLAYLIST,
             Some("music") => &MUSIC,
             Some("livetv") => return Some((Page::Live, &LIVE, l.name.clone())),
-            // Books and photos aren't for this app.
+            // Something the server has learned since.
             _ => return None,
         };
         Some((Page::Library(l.id.clone()), glyph, l.name.clone()))
     }));
-    places.push((Page::Search, &SEARCH, "Search".into()));
-    places.push((Page::Settings, &SETTINGS, "Settings".into()));
+    places.extend(s.office.open.then(|| (Page::Office, &OFFICE, tr("Dashboard").into())));
+    places.push((Page::Settings, &SETTINGS, tr("Settings").into()));
     places
 }
 
 fn rail(s: &Ui, room: Room) -> El {
     let t = &s.theme;
     let mut places = places(s);
+    // A little closer together before some have to be scrolled to.
+    let others = 1 + usize::from(s.account.is_some()) + usize::from(s.network == Network::Offline);
+    let tight = !room.narrow() && (places.len() - 1 + others) as f32 * 70.0 > room.h - 30.0;
     let item = |(page, glyph, name): (Page, &'static Icon, String)| {
-        let here = *s.page() == page;
+        // What is opened from the dashboard is still in it.
+        let here = *s.page() == page || (page == Page::Office && matches!(s.page(), Page::Of(_)));
         let ink = if here { t.accent } else { t.soft };
         col()
             .key(format!("rail-{}", page.key()))
             .role("button")
             .label(name.clone())
             .a11y_selected(here)
-            .size(76.0, 68.0)
-            .gap(5.0)
+            .size(76.0, if tight { 58.0 } else { 68.0 })
+            .gap(if tight { 2.0 } else { 5.0 })
             .center()
             .radius(14.0)
             .hover(t.text.alpha(0.08))
@@ -146,8 +174,9 @@ fn rail(s: &Ui, room: Room) -> El {
     };
     if room.narrow() {
         // As many as there are libraries; what doesn't fit is a swipe away.
-        let fits = places.len() as f32 * 76.0 <= room.w;
-        let line = row().key("rail-places").size(room.w, 72.0).items_center().children(places.into_iter().map(item));
+        let fits = (places.len() + usize::from(s.account.is_some())) as f32 * 76.0 <= room.w;
+        let line = row().key("rail-places").size(room.w, 72.0).items_center();
+        let line = line.children(places.into_iter().map(item)).children(crate::who::rail_item(s));
         return el()
             .key("rail")
             .role("navigation")
@@ -178,7 +207,7 @@ fn rail(s: &Ui, room: Room) -> El {
             col()
                 .key("offline")
                 .role("button")
-                .label("Offline. Try the server again")
+                .label(tr("Offline. Try the server again"))
                 .size(76.0, 68.0)
                 .gap(5.0)
                 .center()
@@ -188,21 +217,21 @@ fn rail(s: &Ui, room: Room) -> El {
                 .cursor(Cursor::Pointer)
                 .on_press(|s: &mut Ui| {
                     s.engine.send(Command::Refresh);
-                    s.say("Trying the server again.".into());
+                    s.say(tr("Trying the server again.").into());
                 })
                 .child(icon(&OFFLINE, 23.0).color(t.soft))
-                .child(text("Offline").font(rune::TextStyle::new(12.0, 560.0)).color(t.soft)),
+                .child(text(tr("Offline")).font(rune::TextStyle::new(12.0, 560.0)).color(t.soft)),
         )
     } else {
         bar
     };
-    bar.child(item(settings))
+    bar.children(crate::who::rail_item(s)).child(item(settings))
 }
 
 /// The way back, at the top of every page that has one.
-fn back_button(s: &Ui) -> Option<El> {
+pub(crate) fn back_button(s: &Ui) -> Option<El> {
     s.can_go_back().then(|| {
-        crate::parts::round(s, "back", &BACK, "Back", false).on_press(|s: &mut Ui, tx: &mut Tx| {
+        crate::parts::round(s, "back", &BACK, tr("Back"), false).on_press(|s: &mut Ui, tx: &mut Tx| {
             s.back(tx);
         })
     })

@@ -5,6 +5,7 @@ use super::player::{control, queue_head, queue_lines, scrub, volume, white};
 use crate::art;
 use crate::format;
 use crate::icons::*;
+use crate::lang::{tr, trf};
 use crate::parts::{Room, picture};
 use crate::queue::Repeat;
 use crate::state::Ui;
@@ -20,7 +21,7 @@ pub(super) const BAR: f32 = 84.0;
 
 fn toggle(w: &Watching, key: &str, size: f32) -> El {
     let paused = w.status.paused || w.status.phase == Phase::Ended;
-    control(key, if paused { &PLAY } else { &PAUSE }, if paused { "Play" } else { "Pause" }, size)
+    control(key, if paused { &PLAY } else { &PAUSE }, if paused { tr("Play") } else { tr("Pause") }, size)
         .on_press(|s: &mut Ui, tx: &mut Tx| s.toggle_pause(tx))
 }
 
@@ -30,27 +31,27 @@ fn cover(s: &Ui, item: &Item, size: f32) -> El {
 
 fn shuffle(s: &Ui) -> Option<El> {
     let q = s.queue.as_ref()?;
-    let button = control("music-shuffle", &SHUFFLE, "Shuffle", 40.0).on_press(Ui::toggle_shuffle);
+    let button = control("music-shuffle", &SHUFFLE, tr("Shuffle"), 40.0).on_press(Ui::toggle_shuffle);
     Some(if q.is_shuffled() { button.fill(white(0.24)) } else { button })
 }
 
 fn repeat(s: &Ui) -> Option<El> {
     let q = s.queue.as_ref()?;
     let (glyph, label) = match q.repeat {
-        Repeat::Off => (&REPEAT, "Repeat: off"),
-        Repeat::All => (&REPEAT, "Repeat: all"),
-        Repeat::One => (&REPEAT_ONE, "Repeat: this one"),
+        Repeat::Off => (&REPEAT, tr("Repeat: off")),
+        Repeat::All => (&REPEAT, tr("Repeat: all")),
+        Repeat::One => (&REPEAT_ONE, tr("Repeat: this one")),
     };
     let button = control("music-repeat", glyph, label, 40.0).on_press(Ui::cycle_repeat);
     Some(if q.repeat == Repeat::Off { button } else { button.fill(white(0.24)) })
 }
 
 fn previous() -> El {
-    control("music-previous", &PREVIOUS, "Previous", 44.0).on_press(|s: &mut Ui, tx: &mut Tx| s.play_previous(tx))
+    control("music-previous", &PREVIOUS, tr("Previous"), 44.0).on_press(|s: &mut Ui, tx: &mut Tx| s.play_previous(tx))
 }
 
 fn next(s: &Ui) -> El {
-    let next = control("music-next", &NEXT, "Next", 44.0);
+    let next = control("music-next", &NEXT, tr("Next"), 44.0);
     match s.next_item() {
         Some(_) => next.on_press(|s: &mut Ui, tx: &mut Tx| s.play_next(tx)),
         None => next.disabled(true).opacity(0.3),
@@ -68,7 +69,7 @@ pub(super) fn bar(s: &Ui, w: &Watching, room: Room) -> El {
     let what = row()
         .key("music-open")
         .role("button")
-        .label(format!("Now playing: {}, {under}", item.name))
+        .label(trf!("Now playing: {name}, {under}", name = item.name, under = under))
         .h(56.0)
         .grow(1.0)
         .min_w(0.0)
@@ -91,7 +92,7 @@ pub(super) fn bar(s: &Ui, w: &Watching, room: Room) -> El {
     let mut out = row()
         .key("music-bar")
         .role("group")
-        .label("Music")
+        .label(tr("Music"))
         .pin(Some(room.rail + 12.0), None, None, Some(if room.narrow() { 80.0 } else { 12.0 }))
         .size(width, 68.0)
         .px(10.0)
@@ -115,7 +116,8 @@ pub(super) fn bar(s: &Ui, w: &Watching, room: Room) -> El {
             .child(volume(s, w));
     }
     out.child(
-        control("music-stop", &CLOSE, "Stop the music", 40.0).on_press(|s: &mut Ui, tx: &mut Tx| s.stop_watching(tx)),
+        control("music-stop", &CLOSE, tr("Stop the music"), 40.0)
+            .on_press(|s: &mut Ui, tx: &mut Tx| s.stop_watching(tx)),
     )
     .child(el().pin(Some(0.0), None, None, Some(0.0)).size(width * part, 3.0).fill(white(0.85)).a11y_hidden())
 }
@@ -157,7 +159,7 @@ pub(super) fn full(s: &Ui, w: &Watching, room: Room) -> El {
                     control(
                         "music-favorite",
                         if favorite { &HEART_FULL } else { &HEART },
-                        if favorite { "Remove from favourites" } else { "Add to favourites" },
+                        if favorite { tr("Remove from favourites") } else { tr("Add to favourites") },
                         44.0,
                     )
                     .on_press(move |s: &mut Ui| s.toggle_favorite(&loved)),
@@ -190,11 +192,11 @@ pub(super) fn full(s: &Ui, w: &Watching, room: Room) -> El {
     } else {
         col().w(inner).gap(28.0).pt(64.0).pb(32.0).child(playing).child(panel)
     };
-    let back = control("music-close", &DOWN, "Back to the pages", 46.0).on_press(|s: &mut Ui| s.listening = false);
+    let back = control("music-close", &DOWN, tr("Back to the pages"), 46.0).on_press(|s: &mut Ui| s.listening = false);
     let ground = Color::srgb(0x0D0E13);
     el().key("music-page")
         .role("region")
-        .label("Now playing")
+        .label(tr("Now playing"))
         .pin(Some(0.0), Some(0.0), None, None)
         .size(room.w, room.h)
         .linear_gradient(PI, [(0.0, ground.mix(t.accent, 0.08)), (1.0, ground)])
@@ -232,9 +234,9 @@ fn panel(s: &Ui, w: &Watching, width: f32, height: f32) -> El {
             .on_press(move |s: &mut Ui| s.words = words)
             .child(text(name.to_owned()).font(font::META).color(if on { Color::srgb(0) } else { white(0.9) }))
     };
-    let tabs = row().gap(6.0).children(words.then(|| tab("music-words", "Lyrics", shown, true))).child(tab(
+    let tabs = row().gap(6.0).children(words.then(|| tab("music-words", tr("Lyrics"), shown, true))).child(tab(
         "music-queue",
-        "Queue",
+        tr("Queue"),
         !shown,
         false,
     ));
@@ -266,7 +268,7 @@ fn panel(s: &Ui, w: &Watching, width: f32, height: f32) -> El {
     } else {
         match &s.queue {
             Some(q) => list.key("music-list").children(queue_lines(q)),
-            None => list.key("music-list").child(text("Only this song").font(font::BODY).color(white(0.6))),
+            None => list.key("music-list").child(text(tr("Only this song")).font(font::BODY).color(white(0.6))),
         }
     };
     let count = s.queue.as_ref().filter(|_| !shown).map(queue_head);
@@ -300,7 +302,7 @@ pub(super) fn song(s: &Ui, key: String, lead: Lead, name: &str, under: &str, sec
     row()
         .key(key)
         .role("button")
-        .label(format!("Play {name}, {under}"))
+        .label(trf!("Play {name}, {under}", name = name, under = under))
         .px(6.0)
         .gap(14.0)
         .grow(1.0)

@@ -11,20 +11,27 @@ mod desk;
 mod format;
 mod help;
 mod icons;
+mod lang;
+mod leaf;
+mod manage;
 mod pad;
 mod pages;
 mod parts;
 mod queue;
+mod read;
 mod remote;
 mod state;
 #[cfg(test)]
 mod tests;
 mod theme;
 mod together;
+mod trouble;
 mod typing;
 mod video;
 mod watch;
+mod who;
 
+pub use manage::Thing;
 pub use pad::Pad;
 pub use state::{Page, Ui};
 pub use video::Video;

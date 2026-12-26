@@ -1,12 +1,15 @@
 use crate::art::Queue;
+use crate::books::{BookError, Leaf, Place, Sheet, Shelf};
+use crate::manage::{self, Deed, Seen, Topic};
 use crate::relay::{Address, Relay};
 use crate::{Account, Config, Dirs, Quality, SecretStore};
 use bytes::Bytes;
 use jellyvision_api::{
     ApiError, Ask, AuthResult, Client, Device, Group, GroupNews, GroupOrder, GroupQueue, ImageRef, Item, ItemKind,
     LyricLine, MediaSegment, MediaSource, MediaStream, News, Order, PlayHow, PlayMethod, PlaybackReport, Repeating,
-    Socket, Streams, Timer, UserData, moment, normalize_server_url, seconds_to_ticks, stamp,
+    Socket, Streams, Timer, Url, User, UserData, moment, normalize_server_url, seconds_to_ticks, stamp,
 };
+use jellyvision_books::Book;
 use jellyvision_cache::{Artwork, CacheError, Card, Facets, PendingMark, Store, View, sync};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -30,6 +33,8 @@ const RECORDINGS: usize = 300;
 const TOGETHER: usize = 100;
 /// How often clocks are compared while watching together.
 const CLOCKS: Duration = Duration::from_secs(30);
+/// What a search looks for, besides those with a search of their own.
+const KINDS: &str = "Movie,Series,BoxSet,Video,MusicVideo,MusicAlbum,Playlist,Photo,PhotoAlbum,Book,AudioBook";
 /// How long typing has to rest before the server is asked to search too.
 const PAUSE: Duration = Duration::from_millis(250);
 /// How often a library is checked for changes while the app stays open.
@@ -46,6 +51,12 @@ pub enum Command {
     },
     CancelSignIn,
     SignOut,
+    /// Goes on as somebody else who has signed in here before. Nobody is signed out.
+    SwitchTo(Account),
+    /// Back to the sign-in page, for another account. Nobody is signed out.
+    Leave,
+    /// Signs an account out that isn't the one in use.
+    Forget(Account),
     Home,
     Library {
         id: String,
@@ -69,6 +80,12 @@ pub enum Command {
     },
     /// Asks for [`Event::Gathered`].
     Gather(Gather),
+    /// Gets a book to read. Asks for [`Event::Book`].
+    Read(String),
+    /// Asks for [`Event::Leaf`]. The first string is the book's id.
+    Leaf(String, Arc<Book>, Leaf),
+    /// How far somebody has come in a book.
+    KeepPlace(Place),
     /// Asks for [`Event::Lyrics`] of a song.
     Lyrics(String),
     /// Asks for [`Event::Groups`].
@@ -113,6 +130,10 @@ pub enum Command {
     Report(Tick),
     /// Another version of the same video took over from this one, which the server can drop.
     Replaced(Arc<Playback>),
+    /// Asks for [`Event::Looked`]. Only for administrators.
+    Look(Topic),
+    /// Asks for [`Event::Done`]. Only for administrators.
+    Do(Box<Deed>),
     /// Tries the server again now instead of at the next retry.
     Refresh,
     SaveConfig(Box<Config>),
@@ -250,6 +271,9 @@ pub struct Want {
     pub audio: Option<i32>,
     /// `Some(None)` when they were turned off.
     pub subtitle: Option<Option<i32>>,
+    /// Which of the item's versions, by its [`MediaSource::id`]. None takes the first that plays
+    /// as it is.
+    pub source: Option<String>,
 }
 
 /// Where playback is, for the server's sake.
@@ -290,12 +314,15 @@ pub enum SignInError {
     WrongPassword,
     /// The token the server gave couldn't be stored safely.
     NotSaved(String),
-    Other(String),
+    Other(ApiError),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HomeRowKind {
     Resume,
+    /// Books to go on with, read out and to read.
+    Listening,
+    Reading,
     NextUp,
     Latest,
 }
@@ -307,6 +334,19 @@ pub struct HomeRow {
     pub library: String,
     pub library_name: String,
     pub items: Arc<[Item]>,
+}
+
+impl HomeRow {
+    /// What the row is known by, whatever is in it.
+    pub fn id(&self) -> String {
+        match self.kind {
+            HomeRowKind::Resume => "resume".into(),
+            HomeRowKind::Listening => "listening".into(),
+            HomeRowKind::Reading => "reading".into(),
+            HomeRowKind::NextUp => "next".into(),
+            HomeRowKind::Latest => format!("latest-{}", self.library),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -342,6 +382,38 @@ pub struct Offer {
     pub selected: bool,
 }
 
+/// What the server makes of a video that can't be sent as it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Conversion {
+    pub video: Option<String>,
+    pub audio: Option<String>,
+    /// Bits a second it aims for.
+    pub bitrate: Option<i64>,
+    /// In the server's words, such as `ContainerBitrateExceedsLimit`.
+    pub reasons: Vec<String>,
+}
+
+/// Its plans are in the address it gives for the outcome.
+fn conversion(url: &Url) -> Conversion {
+    let mut out = Conversion::default();
+    let mut bits = [None; 2];
+    for (name, value) in url.query_pairs() {
+        let first = || value.split(',').next().filter(|v| !v.is_empty()).map(str::to_owned);
+        match name.to_ascii_lowercase().as_str() {
+            "videocodec" => out.video = first(),
+            "audiocodec" => out.audio = first(),
+            "videobitrate" => bits[0] = value.parse::<i64>().ok(),
+            "audiobitrate" => bits[1] = value.parse::<i64>().ok(),
+            "transcodereasons" => {
+                out.reasons = value.split(',').map(str::trim).filter(|r| !r.is_empty()).map(str::to_owned).collect();
+            }
+            _ => {}
+        }
+    }
+    out.bitrate = bits[0].map(|b| b + bits[1].unwrap_or(0));
+    out
+}
+
 /// Everything a player needs to start.
 #[derive(Clone)]
 pub struct Playback {
@@ -357,6 +429,8 @@ pub struct Playback {
     pub drawn: Vec<Offer>,
     pub segments: Vec<MediaSegment>,
     pub method: PlayMethod,
+    /// Set while the server converts it.
+    pub conversion: Option<Conversion>,
     /// The episode after this one.
     pub next: Option<Item>,
     /// Which of the item's versions this is.
@@ -377,13 +451,23 @@ pub enum Event {
     ServerFound {
         name: String,
         quick_connect: Option<String>,
+        /// Who can be picked instead of typed in.
+        users: Vec<User>,
     },
     SignInFailed(SignInError),
+    /// Everybody who can be switched to. Comes before the two below.
+    Accounts(Vec<Account>),
     SignedIn(Account),
     /// The user signed out, or the server no longer accepts the token.
     SignedOut {
         expired: bool,
+        /// Who it was, or was to be.
+        who: Option<Account>,
     },
+    /// Whether this user runs the server.
+    Administers(bool),
+    Looked(Topic, Result<Seen, ApiError>),
+    Done(Box<Deed>, Result<(), ApiError>),
     Libraries(Arc<[Item]>),
     Home(Vec<HomeRow>),
     Library {
@@ -415,6 +499,18 @@ pub enum Event {
     Gathered {
         what: Gather,
         items: Vec<Item>,
+    },
+    /// How much of a book has come so far, from 0 to 1.
+    BookComing(String, f32),
+    Book {
+        id: String,
+        answer: Result<Arc<Book>, BookError>,
+    },
+    /// `None` when that part of the file is damaged.
+    Leaf {
+        id: String,
+        leaf: Leaf,
+        answer: Option<Arc<Sheet>>,
     },
     /// Empty when the song has none.
     Lyrics {
@@ -450,7 +546,7 @@ pub enum Event {
     /// The change was made. Guide and schedule are out of date now.
     Recorded(Record),
     /// The guide, the recordings or the schedule couldn't be had.
-    LiveFailed(String),
+    LiveFailed(ApiError),
     Playlists(Vec<Item>),
     /// Something was added to the playlist of this name.
     AddedTo(String),
@@ -460,9 +556,31 @@ pub enum Event {
         items: Vec<Item>,
     },
     Playable(Arc<Playback>),
-    PlayFailed(String),
+    PlayFailed(Trouble),
     Network(Network),
-    Error(String),
+    Error(Trouble),
+}
+
+/// What went wrong. The words for it are the interface's, in whichever language it speaks.
+#[derive(Clone, Debug)]
+pub enum Trouble {
+    /// Something on this computer that everything else needs, in the system's words.
+    Here(String),
+    /// The server didn't answer as it should.
+    Server(ApiError),
+    /// The settings couldn't be saved.
+    Settings(String),
+    /// Another device, controlled from here, didn't get something.
+    Remote(ApiError),
+    /// The account can't have anything recorded.
+    MayNotRecord,
+    Recording(ApiError),
+    /// Nothing was added to the playlist of this name.
+    Adding(String, ApiError),
+    Playlist(ApiError),
+    MayNotStartGroups,
+    MayNotJoinGroups,
+    Group(ApiError),
 }
 
 /// The UI's end. Dropping it stops everything in the background.
@@ -605,6 +723,7 @@ struct Session {
     detail: Slot,
     search: Slot,
     play: Slot,
+    read: Slot,
     lyrics: Slot,
     guide: Slot,
     reports: UnboundedSender<Due>,
@@ -619,6 +738,7 @@ struct Session {
 /// One queue, so that a stop never overtakes the progress before it.
 enum Due {
     Tick(Tick),
+    Place(Place),
     Flush(mpsc::Sender<()>),
 }
 
@@ -626,6 +746,7 @@ struct Shared {
     client: Client,
     store: Arc<Store>,
     art: Artwork,
+    books: Shelf,
     relay: Address,
     out: Arc<Out>,
     wanted: Mutex<Queue>,
@@ -669,9 +790,26 @@ impl Core {
     /// Signs in with what was saved, without asking the server: cached pages show at once, and a
     /// token that no longer works is found out by the first request.
     async fn restore(&mut self) {
-        let Some(account) = self.config.account.clone() else {
-            return self.out.send(Event::SignedOut { expired: false });
-        };
+        // Settings from before there was a list of accounts only have the one.
+        if let Some(account) = self.config.account.clone() {
+            self.config.remember(account);
+        }
+        self.tell_accounts();
+        let account = self.config.account.clone();
+        match account {
+            Some(account) if !self.config.ask_who || self.config.accounts.len() < 2 => self.enter(account).await,
+            _ => {
+                self.config.account = None;
+                self.out.send(Event::SignedOut { expired: false, who: None });
+            }
+        }
+    }
+
+    fn tell_accounts(&self) {
+        self.out.send(Event::Accounts(self.config.accounts.clone()));
+    }
+
+    async fn enter(&mut self, account: Account) {
         let (secrets, name) = (self.secrets.clone(), account.secret_name());
         let token = tokio::task::spawn_blocking(move || secrets.read(&name)).await.ok().flatten();
         let client = normalize_server_url(&account.server).and_then(|url| Client::new(url, self.device.clone()));
@@ -680,7 +818,32 @@ impl Core {
                 let client = client.signed_in(&account.user_id, token);
                 self.begin_session(client, account).await;
             }
-            _ => self.out.send(Event::SignedOut { expired: true }),
+            _ => {
+                self.config.account = None;
+                self.out.send(Event::SignedOut { expired: true, who: Some(account) });
+            }
+        }
+    }
+
+    /// Ends the session, and leaves the account as it is.
+    fn leave(&mut self) -> Option<Account> {
+        self.stop_signing_in();
+        drop(self.session.take());
+        self.config.account.take()
+    }
+
+    /// Takes an account's token away here, and at the server if that can be reached.
+    async fn drop_token(&self, account: Account) {
+        let (secrets, name) = (self.secrets.clone(), account.secret_name());
+        let token = tokio::task::spawn_blocking(move || {
+            let token = secrets.read(&name);
+            secrets.delete(&name);
+            token
+        });
+        let client = normalize_server_url(&account.server).and_then(|url| Client::new(url, self.device.clone()));
+        if let (Ok(Some(token)), Ok(client)) = (token.await, client) {
+            // Best effort: signing out has to work without the server too.
+            tokio::spawn(async move { client.signed_in(&account.user_id, token).sign_out().await });
         }
     }
 
@@ -690,17 +853,18 @@ impl Core {
         let library: PathBuf =
             self.dirs.cache.join(format!("library-{}-{}.db", clean(&account.server_id), clean(&account.user_id)));
         let (art_dir, limit) = (self.dirs.cache.join("artwork"), self.config.artwork_limit_mb * 1024 * 1024);
+        let books = Shelf::new(self.dirs.cache.join("books"), clean(&account.server_id));
         let opened = tokio::task::spawn_blocking(move || {
             Ok::<_, CacheError>((Store::open(&library)?, Artwork::open(art_dir, limit)?))
         });
         let (store, art) = match opened.await {
             Ok(Ok(opened)) => opened,
-            Ok(Err(e)) => return self.out.send(Event::Error(e.to_string())),
-            Err(e) => return self.out.send(Event::Error(e.to_string())),
+            Ok(Err(e)) => return self.out.send(Event::Error(Trouble::Here(e.to_string()))),
+            Err(e) => return self.out.send(Event::Error(Trouble::Here(e.to_string()))),
         };
         let relay = match Relay::open().await {
             Ok(relay) => relay,
-            Err(e) => return self.out.send(Event::Error(e.to_string())),
+            Err(e) => return self.out.send(Event::Error(Trouble::Here(e.to_string()))),
         };
         let mut serve = Slot::default();
         let address = relay.address();
@@ -710,6 +874,7 @@ impl Core {
             relay: address,
             store: Arc::new(store),
             art,
+            books,
             out: self.out.clone(),
             wanted: Mutex::default(),
             art_bell: Notify::new(),
@@ -739,6 +904,7 @@ impl Core {
             detail: Slot::default(),
             search: Slot::default(),
             play: Slot::default(),
+            read: Slot::default(),
             lyrics: Slot::default(),
             guide: Slot::default(),
             reports,
@@ -753,25 +919,26 @@ impl Core {
     }
 
     async fn end_session(&mut self, expired: bool) {
-        let Some(session) = self.session.take() else { return };
-        if !expired {
-            // Best effort: signing out has to work without the server too.
-            let client = session.shared.client.clone();
-            tokio::spawn(async move { client.sign_out().await });
+        if self.session.is_none() {
+            return;
         }
-        drop(session);
-        if let Some(account) = self.config.account.take() {
-            let secrets = self.secrets.clone();
-            let _ = tokio::task::spawn_blocking(move || secrets.delete(&account.secret_name())).await;
+        let who = self.leave();
+        if let Some(account) = who.clone() {
+            if !expired {
+                // Who was thrown out by the server stays on the list, to sign in again.
+                self.config.accounts.retain(|a| !a.is(&account));
+            }
+            self.drop_token(account).await;
         }
         self.save_config().await;
-        self.out.send(Event::SignedOut { expired });
+        self.tell_accounts();
+        self.out.send(Event::SignedOut { expired, who });
     }
 
     async fn save_config(&self) {
         let (config, dir) = (self.config.clone(), self.dirs.config.clone());
         if let Ok(Err(e)) = tokio::task::spawn_blocking(move || config.save(&dir)).await {
-            self.out.send(Event::Error(format!("Your settings couldn't be saved: {e}")));
+            self.out.send(Event::Error(Trouble::Settings(e.to_string())));
         }
     }
 
@@ -793,12 +960,18 @@ impl Core {
             Internal::Failed(e) => self.out.send(Event::SignInFailed(e)),
             Internal::Found { client, name } => {
                 self.sign_in = Some((client.clone(), name.clone()));
-                let start = match client.quick_connect_enabled().await {
-                    Ok(true) => client.quick_connect_start().await.ok(),
-                    _ => None,
-                };
+                let (start, users) = tokio::join!(
+                    async {
+                        match client.quick_connect_enabled().await {
+                            Ok(true) => client.quick_connect_start().await.ok(),
+                            _ => None,
+                        }
+                    },
+                    client.public_users(),
+                );
+                let users = users.unwrap_or_default();
                 let code = start.as_ref().map(|q| q.code.clone());
-                self.out.send(Event::ServerFound { name: name.clone(), quick_connect: code });
+                self.out.send(Event::ServerFound { name: name.clone(), quick_connect: code, users });
                 if let Some(q) = start {
                     self.approval = Some(tokio::spawn(async move {
                         loop {
@@ -825,6 +998,7 @@ impl Core {
                     server_name,
                     user_id: auth.user.id.clone(),
                     user_name: auth.user.name.clone(),
+                    picture: auth.user.primary_image_tag.clone(),
                 };
                 let (secrets, name, token) = (self.secrets.clone(), account.secret_name(), auth.access_token.clone());
                 let saved = tokio::task::spawn_blocking(move || secrets.write(&name, &token)).await;
@@ -833,7 +1007,9 @@ impl Core {
                 }
                 self.stop_signing_in();
                 self.config.account = Some(account.clone());
+                self.config.remember(account.clone());
                 self.save_config().await;
+                self.tell_accounts();
                 self.begin_session(client.signed_in(&auth.user.id, &auth.access_token), account).await;
             }
         }
@@ -867,10 +1043,39 @@ impl Core {
             }
             Command::CancelSignIn => self.stop_signing_in(),
             Command::SignOut => self.end_session(false).await,
+            Command::SwitchTo(account) => {
+                self.leave();
+                self.config.account = Some(account.clone());
+                self.save_config().await;
+                self.enter(account).await;
+            }
+            Command::Leave => {
+                let who = self.leave();
+                self.save_config().await;
+                self.out.send(Event::SignedOut { expired: false, who });
+            }
+            Command::Forget(account) => {
+                self.config.accounts.retain(|a| !a.is(&account));
+                self.drop_token(account).await;
+                self.save_config().await;
+                self.tell_accounts();
+            }
+            // Pictures of those who can be picked, before anybody is signed in.
+            Command::Art { image, .. } if self.session.is_none() => {
+                let (out, client) = (self.out.clone(), self.sign_in.as_ref().map(|s| s.0.clone()));
+                drop(tokio::spawn(async move {
+                    let bytes = match client {
+                        Some(client) => client.image(&image).await.ok(),
+                        None => None,
+                    };
+                    out.send(Event::Art { image, bytes });
+                }));
+            }
             Command::SaveConfig(config) => {
                 // The UI's copy may be older than a sign-in that has just finished.
                 let account = self.config.account.take();
-                self.config = Config { account, device_id: self.config.device_id.clone(), ..*config };
+                let accounts = std::mem::take(&mut self.config.accounts);
+                self.config = Config { account, accounts, device_id: self.config.device_id.clone(), ..*config };
                 self.save_config().await;
             }
             command => {
@@ -898,7 +1103,7 @@ fn sign_in_error(e: ApiError) -> SignInError {
     match e {
         ApiError::Unauthorized => SignInError::WrongPassword,
         ApiError::Offline => SignInError::Unreachable,
-        e => SignInError::Other(e.to_string()),
+        e => SignInError::Other(e),
     }
 }
 
@@ -931,7 +1136,10 @@ impl Session {
                     Ok(playback) => shared.out.send(Event::Playable(Arc::new(playback))),
                     Err(e) => {
                         shared.note(&e);
-                        shared.out.send(Event::PlayFailed(e.to_string()));
+                        shared.out.send(Event::PlayFailed(match e {
+                            CacheError::Api(e) => Trouble::Server(e),
+                            e => Trouble::Here(e.to_string()),
+                        }));
                     }
                 }
             }),
@@ -958,6 +1166,22 @@ impl Session {
                     shared.out.send(Event::Gathered { what, items });
                 }
             }),
+            Command::Read(id) => self.read.run(async move {
+                let answer = shared.books.fetch(&shared.client, &id, |part| {
+                    shared.out.send(Event::BookComing(id.clone(), part));
+                });
+                let answer = answer.await;
+                if let Err(BookError::Api(e)) = &answer {
+                    shared.note(&CacheError::Api(e.clone()));
+                }
+                shared.out.send(Event::Book { id, answer });
+            }),
+            // Turning pages quickly asks for many, and each one may be the last.
+            Command::Leaf(id, book, leaf) => drop(tokio::spawn(async move {
+                let answer = shared.books.leaf(book, leaf.clone()).await;
+                shared.out.send(Event::Leaf { id, leaf, answer });
+            })),
+            Command::KeepPlace(place) => drop(self.reports.send(Due::Place(place))),
             Command::Lyrics(song) => self.lyrics.run(async move {
                 // Most songs have none, which the server answers with "not found".
                 let lines = shared.client.lyrics(&song).await.map(|l| l.lyrics).unwrap_or_default();
@@ -999,7 +1223,7 @@ impl Session {
                         Steer::Volume(percent) => c.set_volume_on(&session, percent).await,
                     };
                     if let Err(e) = &done {
-                        shared.out.send(Event::Error(format!("The other device didn't get that: {e}")));
+                        shared.out.send(Event::Error(Trouble::Remote(e.clone())));
                     }
                     shared.heard(done);
                 }));
@@ -1030,10 +1254,8 @@ impl Session {
                     };
                     shared.out.send(match &done {
                         Ok(()) => Event::Recorded(what),
-                        Err(ApiError::Status(403)) => {
-                            Event::Error("Your account isn't allowed to change what gets recorded.".into())
-                        }
-                        Err(e) => Event::Error(format!("That couldn't be changed: {e}")),
+                        Err(ApiError::Status(403)) => Event::Error(Trouble::MayNotRecord),
+                        Err(e) => Event::Error(Trouble::Recording(e.clone())),
                     });
                     shared.heard(done);
                 }));
@@ -1049,11 +1271,34 @@ impl Session {
                 drop(tokio::spawn(async move { shared.add_to_playlist(playlist, items).await }));
             }
             Command::EditPlaylist { id, edit } => drop(self.edits.send((id, edit))),
+            Command::Look(topic) => {
+                drop(tokio::spawn(async move {
+                    let seen = manage::look(&shared.client, &topic).await;
+                    if let Err(e) = &seen {
+                        shared.note(&e.clone().into());
+                    }
+                    shared.out.send(Event::Looked(topic, seen));
+                }));
+            }
+            Command::Do(deed) => {
+                drop(tokio::spawn(async move {
+                    let done = manage::act(&shared.client, &deed).await;
+                    match &done {
+                        Ok(()) if deed.moves_titles() => shared.refresh.notify_one(),
+                        Ok(()) => {}
+                        Err(e) => shared.note(&e.clone().into()),
+                    }
+                    shared.out.send(Event::Done(deed, done));
+                }));
+            }
             Command::Refresh => shared.refresh.notify_one(),
             Command::Connect(_)
             | Command::SignIn { .. }
             | Command::CancelSignIn
             | Command::SignOut
+            | Command::SwitchTo(_)
+            | Command::Leave
+            | Command::Forget(_)
             | Command::SaveConfig(_) => {}
         }
     }
@@ -1090,7 +1335,7 @@ impl Shared {
         match sync::blocking(&self.store, f).await {
             Ok(value) => Some(value),
             Err(e) => {
-                self.out.send(Event::Error(e.to_string()));
+                self.out.send(Event::Error(Trouble::Here(e.to_string())));
                 None
             }
         }
@@ -1116,7 +1361,7 @@ impl Shared {
         }
         drop(order);
         let (views, resume, next) =
-            tokio::join!(self.client.views(), self.client.resume(ROW), self.client.next_up(ROW));
+            tokio::join!(self.client.views(), self.client.resume("Video", ROW), self.client.next_up(ROW));
         if let Some(items) = self.heard(resume) {
             self.put_list("resume", items).await;
         }
@@ -1124,6 +1369,16 @@ impl Shared {
             self.put_list("next-up", items).await;
         }
         if let Some(views) = self.heard(views) {
+            // Most servers have no books, and needn't be asked how far somebody is in them.
+            if views.iter().any(|v| matches!(v.collection_type.as_deref(), Some("books") | None)) {
+                let (heard, read) = tokio::join!(self.client.resume("Audio", ROW), self.client.resume("Book", ROW));
+                for (list, items) in [("listening", heard), ("reading", read)] {
+                    if let Some(mut items) = self.heard(items) {
+                        items.retain(|i| matches!(i.kind, ItemKind::AudioBook | ItemKind::Book));
+                        self.put_list(list, items).await;
+                    }
+                }
+            }
             let mut latest = JoinSet::new();
             for id in views.iter().filter(|v| shows_latest(v)).map(|v| v.id.clone()) {
                 let client = self.client.clone();
@@ -1146,7 +1401,13 @@ impl Shared {
 
     async fn home_from_cache(&self) -> Vec<HomeRow> {
         let mut rows = Vec::new();
-        for (kind, name) in [(HomeRowKind::Resume, "resume"), (HomeRowKind::NextUp, "next-up")] {
+        let ours = [
+            (HomeRowKind::Resume, "resume"),
+            (HomeRowKind::NextUp, "next-up"),
+            (HomeRowKind::Listening, "listening"),
+            (HomeRowKind::Reading, "reading"),
+        ];
+        for (kind, name) in ours {
             let items = self.list(name).await.unwrap_or_default();
             rows.push(HomeRow { kind, library: String::new(), library_name: String::new(), items: items.into() });
         }
@@ -1223,7 +1484,7 @@ impl Shared {
         self.db(move |s| s.put(&[item], None)).await;
         let similar = async {
             match kind {
-                ItemKind::Person | ItemKind::Playlist => None,
+                ItemKind::Person | ItemKind::Playlist | ItemKind::Photo | ItemKind::PhotoAlbum => None,
                 _ => Some(self.client.similar(&id, 16).await),
             }
         };
@@ -1234,6 +1495,7 @@ impl Shared {
                 ItemKind::Playlist => Some(self.client.playlist(&id).await),
                 ItemKind::MusicAlbum => Some(self.client.songs_of(&id).await),
                 ItemKind::MusicArtist => Some(self.client.albums_by(&id).await),
+                ItemKind::PhotoAlbum => Some(self.client.photos_in(&id).await),
                 _ => None,
             }
         };
@@ -1315,7 +1577,7 @@ impl Shared {
         // The next letter cancels this, so the server only hears of pauses.
         tokio::time::sleep(PAUSE).await;
         let (titles, songs, episodes, artists, people) = tokio::join!(
-            self.client.search(&query, "Movie,Series,BoxSet,Video,MusicVideo,MusicAlbum,Playlist", 60),
+            self.client.search(&query, KINDS, 60),
             self.client.search(&query, "Audio", 40),
             self.client.search(&query, "Episode", 40),
             self.client.search_artists(&query, 20),
@@ -1337,7 +1599,7 @@ impl Shared {
             AddTo::Known { id, name } => (self.client.add_to_playlist(&id, &items).await, name),
         };
         if let Err(e) = &answer {
-            self.out.send(Event::Error(format!("Nothing was added to {name}: {e}")));
+            self.out.send(Event::Error(Trouble::Adding(name.clone(), e.clone())));
         }
         if self.heard(answer).is_some() {
             self.out.send(Event::AddedTo(name));
@@ -1353,7 +1615,7 @@ impl Shared {
                 PlaylistEdit::Move { entry, to } => self.client.move_in_playlist(&id, entry, *to).await,
             };
             if let Err(e) = &answer {
-                self.out.send(Event::Error(format!("The playlist couldn't be changed: {e}")));
+                self.out.send(Event::Error(Trouble::Playlist(e.clone())));
             }
             self.heard(answer);
             // The interface is ahead of this until the last edit is through.
@@ -1429,7 +1691,7 @@ impl Shared {
     fn tell(&self, answer: Result<Event, ApiError>) {
         let event = match &answer {
             Ok(_) => None,
-            Err(e) => Some(Event::LiveFailed(e.to_string())),
+            Err(e) => Some(Event::LiveFailed(e.clone())),
         };
         self.out.send(self.heard(answer).or(event).expect("one of the two is there"));
     }
@@ -1474,7 +1736,8 @@ impl Shared {
         let mut source = info
             .media_sources
             .iter()
-            .find(|s| s.supports_direct_play && !transcode)
+            .find(|s| want.source.as_ref() == Some(&s.id))
+            .or(info.media_sources.iter().find(|s| s.supports_direct_play && !transcode))
             .or(info.media_sources.first())
             .cloned()
             .ok_or(ApiError::Status(404))?;
@@ -1493,6 +1756,7 @@ impl Shared {
             Some(url) if converted => (self.client.resolve(url)?, PlayMethod::Transcode),
             _ => (self.client.direct_url(&item, &source, info.play_session_id.as_deref())?, PlayMethod::DirectPlay),
         };
+        let conversion = (method == PlayMethod::Transcode).then(|| conversion(&url));
         let of = |kind: &'static str| source.media_streams.iter().filter(move |s| s.kind == kind);
         // Playing the original, the player finds those inside it by itself, and only has to be told
         // about files beside it. Converting leaves them all out, and the server hands them over as
@@ -1537,6 +1801,7 @@ impl Shared {
             drawn,
             segments: segments.unwrap_or_default(),
             method,
+            conversion,
             next,
             source: source.id.clone(),
             session: info.play_session_id.clone(),
@@ -1569,8 +1834,44 @@ impl Shared {
                 // Outdated by what came in while the server was slow to answer.
                 Due::Tick(t) if t.kind == TickKind::Progress && !due.is_empty() => {}
                 Due::Tick(tick) => self.report(tick).await,
+                Due::Place(place) => self.keep_place(place).await,
                 Due::Flush(done) => drop(done),
             }
+        }
+    }
+
+    /// Keeps it here first, so that it is there without the server too.
+    async fn keep_place(&self, place: Place) {
+        let Place { item, ticks, share } = place;
+        let id = item.clone();
+        let order = self.telling.lock().await;
+        let changed = self
+            .db(move |s| {
+                s.queue_position(&item, ticks)?;
+                s.update_user_data(&item, |d| {
+                    d.playback_position_ticks = ticks;
+                    d.played_percentage = Some(f64::from(share) * 100.0);
+                    d.played = false;
+                })
+            })
+            .await
+            .flatten();
+        if let Some(item) = changed {
+            self.out.send(Event::UserData { id, data: item.user_data });
+            self.library_version.send_modify(|v| *v += 1);
+        }
+        drop(order);
+        self.send_places().await;
+    }
+
+    async fn send_places(&self) {
+        for (id, ticks) in self.db(|s| s.queued_positions()).await.unwrap_or_default() {
+            match self.client.save_position(&id, ticks).await {
+                Err(e) if e.is_transient() || matches!(e, ApiError::Unauthorized) => return self.note(&e.into()),
+                // The answer says nothing that isn't known, or the server has made up its mind.
+                _ => self.out.network(Network::Online),
+            }
+            self.db(move |s| s.unqueue_position(&id, ticks)).await;
         }
     }
 
@@ -1664,7 +1965,11 @@ impl Shared {
     async fn sync_once(&self) -> Result<(), CacheError> {
         let views = self.client.views().await?;
         self.out.network(Network::Online);
+        if let Ok(yes) = self.client.administers().await {
+            self.out.send(Event::Administers(yes));
+        }
         self.send_marks().await;
+        self.send_places().await;
         for view in &views {
             let bump = || self.library_version.send_modify(|v| *v += 1);
             sync::library(&self.store, &self.client, view, bump).await?;
@@ -1810,15 +2115,15 @@ impl Shared {
             match (&done, &ask) {
                 (Ok(()), _) => {}
                 (Err(ApiError::Status(403)), Ask::New(_)) => {
-                    self.out.send(Event::Error("Your account isn't allowed to start groups.".into()));
+                    self.out.send(Event::Error(Trouble::MayNotStartGroups));
                 }
                 (Err(ApiError::Status(403)), Ask::Join(_)) => {
-                    self.out.send(Event::Error("Your account isn't allowed to join groups.".into()));
+                    self.out.send(Event::Error(Trouble::MayNotJoinGroups));
                 }
                 // Only those in a group may ask it for something.
                 (Err(ApiError::Status(403)), _) => self.out.send(Event::Group(GroupNews::NotIn)),
                 (Err(_), Ask::Ready(_) | Ask::Buffering(_) | Ask::Ignore(_)) => {}
-                (Err(e), _) => self.out.send(Event::Error(format!("The group didn't get that: {e}"))),
+                (Err(e), _) => self.out.send(Event::Error(Trouble::Group(e.clone()))),
             }
             self.heard(done);
         }
@@ -1876,13 +2181,24 @@ impl Shared {
     async fn marked_elsewhere(&self, all: Vec<(String, UserData)>) {
         let _order = self.telling.lock().await;
         let ours = self.db(|s| s.queued_marks()).await.unwrap_or_default();
-        for (id, data) in all {
+        let places = self.db(|s| s.queued_positions()).await.unwrap_or_default();
+        for (id, mut data) in all {
             // What was changed here since counts, and the server is about to hear of it.
-            if ours.iter().any(|m| m.0 == id) {
+            if ours.iter().any(|m| m.0 == id) || places.iter().any(|p| p.0 == id) {
                 continue;
             }
             let (item, stored) = (id.clone(), data.clone());
-            self.db(move |s| s.update_user_data(&item, |d| *d = stored)).await;
+            let kept = self.db(move |s| {
+                s.update_user_data(&item, |d| {
+                    // Of a book only this device knows how much of it that is.
+                    let share =
+                        d.played_percentage.filter(|_| d.playback_position_ticks == stored.playback_position_ticks);
+                    *d = UserData { played_percentage: stored.played_percentage.or(share), ..stored }
+                })
+            });
+            if let Some(item) = kept.await.flatten() {
+                data = item.user_data;
+            }
             self.out.send(Event::UserData { id, data });
         }
         self.library_version.send_modify(|v| *v += 1);
@@ -1920,10 +2236,11 @@ impl Drop for Session {
     }
 }
 
-fn shows_latest(view: &Item) -> bool {
+/// Whether the home page has a row for what is new in this library.
+pub fn shows_latest(view: &Item) -> bool {
     matches!(
         view.collection_type.as_deref(),
-        Some("movies" | "tvshows" | "homevideos" | "musicvideos" | "music") | None
+        Some("movies" | "tvshows" | "homevideos" | "photos" | "musicvideos" | "music" | "books") | None
     )
 }
 

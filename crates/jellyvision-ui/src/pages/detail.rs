@@ -4,6 +4,7 @@ use crate::acts::acts;
 use crate::art;
 use crate::format;
 use crate::icons::*;
+use crate::lang::{tr, trf};
 use crate::parts::{
     CAPTION, GAP, Room, Tile, arrows, button, choices, cover_height, empty, facts, picture, round, scenery, shelf,
 };
@@ -20,8 +21,8 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
         return if s.detail_failed.as_deref() == Some(id) {
             let message = empty(
                 s,
-                "This page isn't available",
-                "It hasn't been stored on this computer, and the server can't be reached.",
+                tr("This page isn't available"),
+                tr("It hasn't been stored on this computer, and the server can't be reached."),
             );
             page.child(row().pl(room.left()).pt(room.h * 0.35).child(message))
         } else {
@@ -40,9 +41,12 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
             .justify_end()
             .child(match item.kind {
                 // Covers are how people know their records.
-                ItemKind::MusicAlbum | ItemKind::MusicArtist if room.w >= 1000.0 => {
+                // And their books.
+                ItemKind::MusicAlbum | ItemKind::MusicArtist | ItemKind::Book | ItemKind::AudioBook
+                    if room.w >= 1000.0 =>
+                {
                     let cover = art::poster_of(item, 240.0 * s.density.get());
-                    let cover = picture(s, cover.as_ref(), 240.0, 240.0, item.kind);
+                    let cover = picture(s, cover.as_ref(), 240.0, cover_height(item.kind, 240.0), item.kind);
                     row().gap(34.0).items_end().child(cover).child(summary(s, room, d))
                 }
                 _ => summary(s, room, d),
@@ -61,7 +65,7 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
             s,
             room,
             "people",
-            Some(("Cast and crew", None)),
+            Some((tr("Cast and crew"), None)),
             cast.len(),
             (118.0, 118.0 + CAPTION),
             |_, i| format!("person:{i}").into(),
@@ -70,7 +74,11 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
                 let Some(p) = people.filter(|p| p.kind.as_deref() != Some("Writer")).nth(i) else { return el() };
                 let t = &s.theme;
                 let photo = art::poster(&p.id, p.primary_image_tag.as_deref(), 118.0 * s.density.get());
-                let role = p.role.as_deref().filter(|r| !r.is_empty()).or(p.kind.as_deref()).unwrap_or_default();
+                let role = p
+                    .role
+                    .as_deref()
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or_else(|| format::part_of(p.kind.as_deref().unwrap_or_default()));
                 col()
                     .w(118.0)
                     .gap(9.0)
@@ -95,7 +103,7 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
                 s,
                 room,
                 "extras",
-                Some(("Trailers and extras", None)),
+                Some((tr("Trailers and extras"), None)),
                 d.extras.len(),
                 (w, h + CAPTION),
                 move |s, i| format!("extra:{}", of(s, i).map(|x| x.id).unwrap_or_default()).into(),
@@ -117,15 +125,14 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
                 s,
                 room,
                 "similar",
-                Some(("More like this", None)),
+                Some((tr("More like this"), None)),
                 d.similar.len(),
                 (w, h + CAPTION),
                 move |s, i| format!("similar:{}", of(s, i).map(|x| x.id).unwrap_or_default()).into(),
                 move |s, i| {
                     let Some(x) = of(s, i) else { return el() };
-                    let id = x.id.clone();
                     acts(Tile::poster(s, &x, w).build(s, w, h), &x)
-                        .on_press(move |s: &mut Ui, tx: &mut Tx| s.open(Page::Detail(id.clone()), tx))
+                        .on_press(move |s: &mut Ui, tx: &mut Tx| s.enter(&x, tx))
                 },
             )
             .mt(18.0),
@@ -146,7 +153,7 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
             row()
                 .key("series")
                 .role("link")
-                .label(format!("Go to {series}"))
+                .label(trf!("Go to {series}", series = series))
                 .self_start()
                 .focusable(true)
                 .radius(6.0)
@@ -162,7 +169,7 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
             row()
                 .key("artist")
                 .role("link")
-                .label(format!("Go to {}", artist.name))
+                .label(trf!("Go to {name}", name = artist.name))
                 .self_start()
                 .focusable(true)
                 .radius(6.0)
@@ -201,10 +208,10 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
     if let Some(target) = target {
         let number = (target.id != item.id).then(|| format::episode_number(target)).flatten();
         let label = match (number, format::left(target)) {
-            (Some(n), Some(left)) => format!("Resume {n}  ·  {left}"),
-            (Some(n), None) => format!("Play {n}"),
-            (None, Some(left)) => format!("Resume  ·  {left}"),
-            (None, None) => "Play".into(),
+            (Some(n), Some(left)) => trf!("Resume {n}  ·  {left}", n = n, left = left),
+            (Some(n), None) => trf!("Play {n}", n = n),
+            (None, Some(left)) => trf!("Resume  ·  {left}", left = left),
+            (None, None) => tr("Play").into(),
         };
         let play = target.clone();
         buttons = buttons.child(
@@ -214,20 +221,26 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
         if target.progress() > 0.0 {
             let again = target.clone();
             buttons = buttons.child(
-                button(s, "restart", Some(&RESTART), "Start over", false)
+                button(s, "restart", Some(&RESTART), tr("Start over"), false)
                     .on_press(move |s: &mut Ui, tx: &mut Tx| s.play(&again, true, tx)),
             );
         }
     }
+    if item.kind == ItemKind::Book {
+        buttons = buttons.child(reading(s, item));
+    }
+    if d.titles.iter().flatten().any(|i| i.kind == ItemKind::Photo) && item.kind == ItemKind::PhotoAlbum {
+        buttons = buttons.child(button(s, "play", Some(&PLAY), tr("Slideshow"), true).on_press(Ui::show_slides));
+    }
     if several.len() > 1 {
         if target.is_none() {
             buttons = buttons.child(
-                button(s, "play", Some(&PLAY), "Play all", true)
+                button(s, "play", Some(&PLAY), tr("Play all"), true)
                     .on_press(|s: &mut Ui, tx: &mut Tx| s.play_page(None, false, tx)),
             );
         }
         buttons = buttons.child(
-            round(s, "shuffle", &SHUFFLE, "Shuffle", false)
+            round(s, "shuffle", &SHUFFLE, tr("Shuffle"), false)
                 .on_press(|s: &mut Ui, tx: &mut Tx| s.play_page(None, true, tx)),
         );
     }
@@ -235,21 +248,23 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
         let (all, any) = (Gather::By(item.id.clone()), Gather::By(item.id.clone()));
         buttons = buttons
             .child(
-                button(s, "play", Some(&PLAY), "Play all", true)
+                button(s, "play", Some(&PLAY), tr("Play all"), true)
                     .on_press(move |s: &mut Ui| s.gather(all.clone(), false)),
             )
             .child(
-                round(s, "shuffle", &SHUFFLE, "Shuffle", false).on_press(move |s: &mut Ui| s.gather(any.clone(), true)),
+                round(s, "shuffle", &SHUFFLE, tr("Shuffle"), false)
+                    .on_press(move |s: &mut Ui| s.gather(any.clone(), true)),
             );
     }
     if item.kind.is_music() {
         let mix = Gather::Mix(item.id.clone());
-        buttons = buttons
-            .child(button(s, "mix", Some(&MIX), "Mix", false).on_press(move |s: &mut Ui| s.gather(mix.clone(), false)));
+        buttons = buttons.child(
+            button(s, "mix", Some(&MIX), tr("Mix"), false).on_press(move |s: &mut Ui| s.gather(mix.clone(), false)),
+        );
     }
     if let Some(trailer) = trailer(d) {
         buttons = buttons.child(
-            button(s, "trailer", Some(&TRAILER), "Trailer", false)
+            button(s, "trailer", Some(&TRAILER), tr("Trailer"), false)
                 .on_press(move |s: &mut Ui, tx: &mut Tx| s.play_trailer(&trailer, tx)),
         );
     }
@@ -258,16 +273,18 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
     let (played, favorite) = (item.user_data.played, item.user_data.is_favorite);
     out = out.child(
         buttons
-            .children((item.kind != ItemKind::Person && !item.kind.is_music()).then(|| {
-                round(s, "watched", &CHECK, if played { "Mark as unwatched" } else { "Mark as watched" }, played)
-                    .on_press(move |s: &mut Ui| s.toggle_played(&watched))
-            }))
+            .children((!matches!(item.kind, ItemKind::Person | ItemKind::PhotoAlbum) && !item.kind.is_music()).then(
+                || {
+                    round(s, "watched", &CHECK, format::mark(item), played)
+                        .on_press(move |s: &mut Ui| s.toggle_played(&watched))
+                },
+            ))
             .children((!matches!(item.kind, ItemKind::Person | ItemKind::Playlist)).then(|| {
-                round(s, "add-to-playlist", &PLAYLIST, "Add to a playlist", false)
+                round(s, "add-to-playlist", &PLAYLIST, tr("Add to a playlist"), false)
                     .on_press(move |s: &mut Ui, tx: &mut Tx| s.add_to_playlist(&wanted, tx))
             }))
-            .children((item.kind != ItemKind::Person).then(|| {
-                round(s, "cast", &CAST, "Play on another device", false)
+            .children((!matches!(item.kind, ItemKind::Person | ItemKind::PhotoAlbum | ItemKind::Book)).then(|| {
+                round(s, "cast", &CAST, tr("Play on another device"), false)
                     .on_press(move |s: &mut Ui, tx: &mut Tx| s.cast(Some(there.clone()), tx))
             }))
             .child(
@@ -275,13 +292,28 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
                     s,
                     "favorite",
                     if favorite { &HEART_FULL } else { &HEART },
-                    if favorite { "Remove from favourites" } else { "Add to favourites" },
+                    if favorite { tr("Remove from favourites") } else { tr("Add to favourites") },
                     favorite,
                 )
                 .on_press(move |s: &mut Ui| s.toggle_favorite(&loved)),
             ),
     );
-    let technical = format::technical(item);
+    if let Some((_, why)) = s.unread.as_ref().filter(|u| u.0 == item.id) {
+        out = out.child(text(why.clone()).font(font::BODY).color(t.text).max_w(w.min(640.0)).wrap());
+    }
+    let chosen = s.versions.get(&item.id);
+    let source = item.media_sources.iter().position(|x| Some(&x.id) == chosen).unwrap_or(0);
+    if item.media_sources.len() > 1 {
+        let names: Vec<_> = item.media_sources.iter().map(format::version).collect();
+        let names: Vec<_> = names.iter().enumerate().map(|(n, name)| (n, name.as_str())).collect();
+        out = out.child(choices(s, "version", tr("Version"), &names, source, |s, n, _| {
+            let Some(d) = &s.detail else { return };
+            if let Some(source) = d.item.media_sources.get(n) {
+                s.versions.insert(d.item.id.clone(), source.id.clone());
+            }
+        }));
+    }
+    let technical = item.media_sources.get(source).map(format::technical).unwrap_or_default();
     if !technical.is_empty() {
         out = out.child(row().gap(8.0).mt(4.0).flex_wrap().children(technical.into_iter().map(|f| {
             row()
@@ -294,6 +326,26 @@ fn summary(s: &Ui, room: Room, d: &Detail) -> El {
         })));
     }
     out
+}
+
+/// Opens a book, or says how much of it has come.
+fn reading(s: &Ui, item: &Item) -> El {
+    if let Some((_, part)) = s.opening.as_ref().filter(|o| o.0.id == item.id) {
+        let label = match (part * 100.0).round() {
+            0.0 => tr("Opening").to_owned(),
+            n => trf!("Opening, {n} %", n = n),
+        };
+        return button(s, "play", Some(&BOOK), label, true).opacity(0.7);
+    }
+    let begun = item.user_data.playback_position_ticks > 0;
+    let label = match (item.progress() * 100.0).round() {
+        _ if !begun => tr("Read").to_owned(),
+        // Another device was the last to read it, and only said where it stopped.
+        0.0 => tr("Continue reading").to_owned(),
+        n => trf!("Continue  ·  {n} %", n = n),
+    };
+    let item = item.clone();
+    button(s, "play", Some(&BOOK), label, true).on_press(move |s: &mut Ui| s.read(&item))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -319,7 +371,7 @@ impl Ui {
             Trailer::Here(item) => self.play(item, true, tx),
             Trailer::Elsewhere(url) => {
                 if tx.open_url(url).is_err() {
-                    self.say("The trailer's address doesn't work.".into());
+                    self.say(tr("The trailer's address doesn't work.").into());
                 }
             }
         }
@@ -353,7 +405,7 @@ fn of(s: &Ui, i: usize) -> Option<&Item> {
 /// Whether an item's page is about what is in it.
 pub(crate) fn gathers(kind: ItemKind) -> bool {
     use ItemKind::*;
-    matches!(kind, BoxSet | Person | Playlist | MusicAlbum | MusicArtist)
+    matches!(kind, BoxSet | Person | Playlist | MusicAlbum | MusicArtist | PhotoAlbum)
 }
 
 /// Everything in a collection, or by a person.
@@ -362,19 +414,25 @@ fn titles(s: &Ui, room: Room, d: &Detail) -> El {
     let out = col().w_full().mb(26.0);
     let Some(titles) = &d.titles else {
         // Still on their way, unless there is nobody to send them.
-        let message = "They haven't been stored on this computer, and the server can't be reached.";
-        let message = (s.network == Network::Offline).then(|| empty(s, "The titles can't be shown", message));
+        let message = tr("They haven't been stored on this computer, and the server can't be reached.");
+        let message = (s.network == Network::Offline).then(|| empty(s, tr("The titles can't be shown"), message));
         return out.children(message.map(|m| row().pl(room.left()).child(m)));
     };
     if titles.is_empty() {
         let message = if person {
-            empty(s, "Nothing here yet", "None of the films or series on your server list this person.")
+            empty(s, tr("Nothing here yet"), tr("None of the films or series on your server list this person."))
         } else if d.item.kind.is_music() {
-            empty(s, "Nothing here yet", "The server lists no music for this.")
+            empty(s, tr("Nothing here yet"), tr("The server lists no music for this."))
+        } else if d.item.kind == ItemKind::PhotoAlbum {
+            empty(s, tr("This album is empty"), tr("Add photos to its folder on your server and they'll show up here."))
         } else if d.item.kind == ItemKind::Playlist {
-            empty(s, "This playlist is empty", "Add something to it from the page of a film, a series or an episode.")
+            empty(
+                s,
+                tr("This playlist is empty"),
+                tr("Add something to it from the page of a film, a series or an episode."),
+            )
         } else {
-            empty(s, "This collection is empty", "Add something to it on your server and it will show up here.")
+            empty(s, tr("This collection is empty"), tr("Add something to it on your server and it will show up here."))
         };
         return out.child(row().pl(room.left()).child(message));
     }
@@ -382,11 +440,13 @@ fn titles(s: &Ui, room: Room, d: &Detail) -> El {
         return out.child(tracks(room, titles.len(), if titles[0].kind == ItemKind::Audio { 60.0 } else { 76.0 }));
     }
     let (cols, w, _) = room.posters();
-    let h = cover_height(titles[0].kind, w);
+    // Photos and the odd video among them, side by side.
+    let h = if d.item.kind == ItemKind::PhotoAlbum { w } else { cover_height(titles[0].kind, w) };
     let heading = match d.item.kind {
-        ItemKind::Person => "Films and series",
-        ItemKind::MusicArtist => "Albums",
-        _ => "In this collection",
+        ItemKind::Person => tr("Films and series"),
+        ItemKind::MusicArtist => tr("Albums"),
+        ItemKind::PhotoAlbum => tr("In this album"),
+        _ => tr("In this collection"),
     };
     out.gap(14.0).child(row().pl(room.left()).child(text(heading).font(font::HEADING).color(s.theme.text))).child(
         col()
@@ -401,10 +461,9 @@ fn titles(s: &Ui, room: Room, d: &Detail) -> El {
                 |s: &Ui, i| format!("title:{}", of(s, i).map(|x| x.id.as_str()).unwrap_or_default()).into(),
                 move |s: &Ui, i| {
                     let Some(x) = of(s, i) else { return el() };
-                    let id = x.id.clone();
-                    Tile::poster(s, x, w)
-                        .build(s, w, h)
-                        .on_press(move |s: &mut Ui, tx: &mut Tx| s.open(Page::Detail(id.clone()), tx))
+                    let open = x.clone();
+                    acts(Tile::poster(s, x, w).build(s, w, h), x)
+                        .on_press(move |s: &mut Ui, tx: &mut Tx| s.enter(&open, tx))
                 },
             )
             .virtual_grid_cols(cols)
@@ -453,7 +512,7 @@ fn song_line(s: &Ui, x: &Item, i: usize) -> El {
         under.clear();
     }
     if on_album && several {
-        let disc = format!("Disc {}", x.parent_index_number.unwrap_or(1));
+        let disc = trf!("Disc {n}", n = x.parent_index_number.unwrap_or(1));
         under = if under.is_empty() { disc } else { format!("{disc}  ·  {under}") };
     }
     song(s, format!("play-track-{i}"), lead, &x.name, &under, x.runtime_seconds(), &x.id)
@@ -473,7 +532,7 @@ fn film_line(s: &Ui, x: &Item, i: usize, h: f32) -> El {
     row()
         .key(format!("play-track-{i}"))
         .role("button")
-        .label(format!("Play {}, {detail}", format::title(x)))
+        .label(trf!("Play {name}, {under}", name = format::title(x), under = detail))
         .h(h - 8.0)
         .px(4.0)
         .gap(16.0)
@@ -507,11 +566,11 @@ fn track_buttons(s: &Ui, x: &Item, i: usize, count: usize, w: f32) -> Vec<El> {
             if can { step.on_press(move |s: &mut Ui| s.move_track(i, to)) } else { step.disabled(true).opacity(0.25) }
         };
         if !room_is_tight(w) {
-            out.push(step("track-up", &UP, "Move up", i > 0, i.saturating_sub(1)));
-            out.push(step("track-down", &DOWN, "Move down", i + 1 < count, i + 1));
+            out.push(step("track-up", &UP, tr("Move up"), i > 0, i.saturating_sub(1)));
+            out.push(step("track-down", &DOWN, tr("Move down"), i + 1 < count, i + 1));
         }
         out.push(
-            round(s, &format!("track-out-{i}"), &CLOSE, "Remove from this playlist", false)
+            round(s, &format!("track-out-{i}"), &CLOSE, tr("Remove from this playlist"), false)
                 .size(38.0, 38.0)
                 .fill(t.text.alpha(0.0))
                 .on_press(move |s: &mut Ui| s.remove_track(i)),
@@ -568,7 +627,7 @@ fn seasons(s: &Ui, room: Room, d: &Detail) -> El {
     // `choices` compares its values, and an index does that more cheaply than an id.
     let names: Vec<(usize, &str)> = d.seasons.iter().enumerate().map(|(n, x)| (n, x.name.as_str())).collect();
     let chosen = d.seasons.iter().position(|x| x.id == season).unwrap_or(usize::MAX);
-    let chosen = choices(s, "season", "Season", &names, chosen, |s, n, _| {
+    let chosen = choices(s, "season", tr("Season"), &names, chosen, |s, n, _| {
         s.season = s.detail.as_ref().and_then(|d| Some(d.seasons.get(n)?.id.clone()));
     });
     let along = arrows(s, room, &format!("episodes-{season}"), here.len(), w);

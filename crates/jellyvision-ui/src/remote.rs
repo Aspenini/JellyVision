@@ -2,6 +2,7 @@
 
 use crate::format;
 use crate::icons::*;
+use crate::lang::{tr, trf};
 use crate::parts::{Room, button, round};
 use crate::queue::{Queue, Repeat};
 use crate::state::{Page, Ui};
@@ -30,7 +31,7 @@ impl Ui {
     pub(crate) fn play_these(&mut self, items: Vec<Item>, at: usize, start: f64, how: PlayHow, tx: &mut Tx) {
         let mut items: Vec<_> = items.into_iter().filter(|i| i.kind.is_playable()).collect();
         if items.is_empty() {
-            return self.say("Another device asked for something that can't be played here.".into());
+            return self.say(tr("Another device asked for something that can't be played here.").into());
         }
         if how == PlayHow::Now || self.watching.is_none() {
             let at = at.min(items.len() - 1);
@@ -55,8 +56,8 @@ impl Ui {
         let to = if how == PlayHow::Next { queue.at + 1 } else { queue.items.len() };
         let to = to.min(queue.items.len());
         self.say(match items.len() {
-            1 => format!("{} was added to the queue", items[0].name),
-            n => format!("{n} titles were added to the queue"),
+            1 => trf!("{name} was added to the queue", name = items[0].name),
+            n => trf!("{n} titles were added to the queue", n = n),
         });
         if shared {
             let items = items.into_iter().map(|i| i.id).collect();
@@ -173,10 +174,10 @@ pub(crate) fn dialog(s: &Ui, room: Room, c: &Casting) -> El {
     let w = (room.w - 40.0).min(560.0);
     let inner = w - 48.0;
     let known = match c.devices.as_deref() {
-        None => col().child(text("Looking for other devices.").font(font::BODY).color(t.soft)),
+        None => col().child(text(tr("Looking for other devices.")).font(font::BODY).color(t.soft)),
         Some([]) => {
-            let why = "None is there right now. A television or phone shows up here while Jellyfin is open on it, \
-                       signed in to the same server.";
+            let why = tr("None is there right now. A television or phone shows up here while Jellyfin is open on it, \
+                       signed in to the same server.");
             col().child(text(why).font(font::BODY).color(t.soft).max_w(inner).wrap())
         }
         Some(all) => col()
@@ -189,7 +190,7 @@ pub(crate) fn dialog(s: &Ui, room: Room, c: &Casting) -> El {
     let dialog = col()
         .key("cast")
         .role("dialog")
-        .label("Other devices")
+        .label(tr("Other devices"))
         .w(w)
         .padding(24.0)
         .gap(16.0)
@@ -205,18 +206,16 @@ pub(crate) fn dialog(s: &Ui, room: Room, c: &Casting) -> El {
                 .w(inner)
                 .justify_between()
                 .items_center()
-                .child(text("Other devices").font(font::HEADING).color(t.text))
+                .child(text(tr("Other devices")).font(font::HEADING).color(t.text))
                 .child(
-                    round(s, "cast-close", &CLOSE, "Close", false)
+                    round(s, "cast-close", &CLOSE, tr("Close"), false)
                         .size(38.0, 38.0)
                         .on_press(|s: &mut Ui| s.casting = None),
                 ),
         )
-        .children(
-            c.item
-                .as_ref()
-                .map(|i| text(format!("Play {} on", i.name)).font(font::BODY).color(t.soft).max_w(inner).truncate()),
-        )
+        .children(c.item.as_ref().map(|i| {
+            text(trf!("Play {name} on", name = i.name)).font(font::BODY).color(t.soft).max_w(inner).truncate()
+        }))
         .child(known);
     el().key("cast-back")
         .pin(Some(0.0), Some(0.0), None, None)
@@ -241,11 +240,12 @@ fn device(s: &Ui, d: &Session, item: Option<&Item>, w: f32) -> El {
     );
     if let Some(item) = item {
         let (id, item) = (id.clone(), item.clone());
-        head =
-            head.child(button(s, &format!("cast-play-{id}"), Some(&PLAY), "Play", true).on_press(move |s: &mut Ui| {
+        head = head.child(button(s, &format!("cast-play-{id}"), Some(&PLAY), tr("Play"), true).on_press(
+            move |s: &mut Ui| {
                 let from = api::ticks_to_seconds(item.user_data.playback_position_ticks);
                 s.steer(&id, Steer::Play(item.id.clone(), from));
-            }));
+            },
+        ));
     }
     let mut out = col().w(w).padding(16.0).gap(12.0).radius(14.0).fill(t.text.alpha(0.05)).child(head);
     if let Some(playing) = &d.now_playing_item {
@@ -278,18 +278,18 @@ fn device(s: &Ui, d: &Session, item: Option<&Item>, w: f32) -> El {
                 row()
                     .gap(8.0)
                     .items_center()
-                    .child(act("cast-previous", &PREVIOUS, "Previous", Steer::Previous))
+                    .child(act("cast-previous", &PREVIOUS, tr("Previous"), Steer::Previous))
                     .child(act(
                         "cast-toggle",
                         if paused { &PLAY } else { &PAUSE },
-                        if paused { "Play" } else { "Pause" },
+                        if paused { tr("Play") } else { tr("Pause") },
                         Steer::PlayPause,
                     ))
-                    .child(act("cast-next", &NEXT, "Next", Steer::Next))
-                    .child(act("cast-stop", &CLOSE, "Stop", Steer::Stop))
-                    .children(louder(-10).map(|v| act("cast-quieter", &MUTED, "Quieter", v).ml(16.0)))
+                    .child(act("cast-next", &NEXT, tr("Next"), Steer::Next))
+                    .child(act("cast-stop", &CLOSE, tr("Stop"), Steer::Stop))
+                    .children(louder(-10).map(|v| act("cast-quieter", &MUTED, tr("Quieter"), v).ml(16.0)))
                     .children(volume.map(|v| text(format!("{v} %")).font(font::TIME).color(t.soft)))
-                    .children(louder(10).map(|v| act("cast-louder", &VOLUME, "Louder", v))),
+                    .children(louder(10).map(|v| act("cast-louder", &VOLUME, tr("Louder"), v))),
             );
     }
     out

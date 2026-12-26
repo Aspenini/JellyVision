@@ -2,6 +2,7 @@
 //! X on a controller.
 
 use crate::icons::*;
+use crate::lang::tr;
 use crate::parts::Room;
 use crate::state::{Page, Ui};
 use crate::theme::font;
@@ -35,55 +36,56 @@ fn known(s: &Ui, item: &Item) -> Vec<(&'static Icon, &'static str, Act)> {
         // A library's cards don't say where they were left, and a group has to be told.
         let known = item.user_data.playback_position_ticks > 0 || !s.is_shared();
         if !begun || known {
-            add(&PLAY, if begun { "Resume" } else { "Play" }, |s, i, tx| s.play(i, false, tx));
+            add(&PLAY, if begun { tr("Resume") } else { tr("Play") }, |s, i, tx| s.play(i, false, tx));
         }
         if begun {
-            add(&RESTART, "Start over", |s, i, tx| s.play(i, true, tx));
+            add(&RESTART, tr("Start over"), |s, i, tx| s.play(i, true, tx));
         }
         // Behind what has no end, nothing ever has its turn.
         if s.watching.as_ref().is_some_and(|w| !w.live) {
-            add(&QUEUE, "Play next", |s, i, tx| s.play_these(vec![i.clone()], 0, 0.0, PlayHow::Next, tx));
-            add(&QUEUE, "Add to the queue", |s, i, tx| s.play_these(vec![i.clone()], 0, 0.0, PlayHow::Last, tx));
+            add(&QUEUE, tr("Play next"), |s, i, tx| s.play_these(vec![i.clone()], 0, 0.0, PlayHow::Next, tx));
+            add(&QUEUE, tr("Add to the queue"), |s, i, tx| s.play_these(vec![i.clone()], 0, 0.0, PlayHow::Last, tx));
         }
     }
     if kind == ItemKind::MusicArtist {
-        add(&PLAY, "Play all", |s, i, _| s.gather(Gather::By(i.id.clone()), false));
+        add(&PLAY, tr("Play all"), |s, i, _| s.gather(Gather::By(i.id.clone()), false));
     }
     if kind.is_music() {
-        add(&MIX, "Mix", |s, i, _| s.gather(Gather::Mix(i.id.clone()), false));
+        add(&MIX, tr("Mix"), |s, i, _| s.gather(Gather::Mix(i.id.clone()), false));
     }
     if kind != ItemKind::Trailer {
-        add(&FOLDER, "Open", |s, i, tx| s.open(Page::Detail(i.id.clone()), tx));
+        add(&FOLDER, tr("Open"), |s, i, tx| s.enter(i, tx));
     }
     if kind == ItemKind::Episode && item.series_id.is_some() {
-        add(&SERIES, "Go to the series", |s, i, tx| {
+        add(&SERIES, tr("Go to the series"), |s, i, tx| {
             if let Some(id) = &i.series_id {
                 s.open(Page::Detail(id.clone()), tx);
             }
         });
     }
     if kind == ItemKind::Audio && item.album_id.is_some() {
-        add(&MUSIC, "Go to the album", |s, i, tx| {
+        add(&MUSIC, tr("Go to the album"), |s, i, tx| {
             if let Some(id) = &i.album_id {
                 s.open(Page::Detail(id.clone()), tx);
             }
         });
     }
-    if kind != ItemKind::Person && !kind.is_music() {
-        let label = if item.user_data.played { "Mark as unwatched" } else { "Mark as watched" };
+    let photos = matches!(kind, ItemKind::Photo | ItemKind::PhotoAlbum);
+    if kind != ItemKind::Person && !kind.is_music() && !photos {
+        let label = crate::format::mark(item);
         add(&CHECK, label, |s, i, _| s.toggle_played(i));
     }
     let loved = item.user_data.is_favorite;
     add(
         if loved { &HEART_FULL } else { &HEART },
-        if loved { "Remove from favourites" } else { "Add to favourites" },
+        if loved { tr("Remove from favourites") } else { tr("Add to favourites") },
         |s, i, _| s.toggle_favorite(i),
     );
     if !matches!(kind, ItemKind::Person | ItemKind::Playlist) {
-        add(&PLAYLIST, "Add to a playlist", |s, i, tx| s.add_to_playlist(i, tx));
+        add(&PLAYLIST, tr("Add to a playlist"), |s, i, tx| s.add_to_playlist(i, tx));
     }
-    if kind != ItemKind::Person {
-        add(&CAST, "Play on another device", |s, i, tx| s.cast(Some(i.clone()), tx));
+    if kind != ItemKind::Person && kind != ItemKind::Book && !photos {
+        add(&CAST, tr("Play on another device"), |s, i, tx| s.cast(Some(i.clone()), tx));
     }
     out
 }

@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+mod books;
+mod office;
 mod paint;
 mod video;
 
@@ -24,6 +26,8 @@ const MUSIC: &str = "library-music";
 const PLAYLISTS: &str = "library-playlists";
 const COLLECTIONS: &str = "library-collections";
 const LIVE: &str = "library-live";
+const PHOTOS: &str = "library-photos";
+const BOOKS: &str = "library-books";
 const TICKS: i64 = 10_000_000;
 
 pub struct Server {
@@ -33,6 +37,9 @@ pub struct Server {
 
 struct State {
     online: AtomicBool,
+    office: Mutex<office::Office>,
+    /// Whether the account may have files.
+    downloads: AtomicBool,
     /// Rejects the token, as after "sign out everywhere".
     revoked: AtomicBool,
     quick_connect_polls: AtomicUsize,
@@ -76,6 +83,7 @@ impl Server {
         }
         let state = Arc::new(State {
             online: AtomicBool::new(true),
+            downloads: AtomicBool::new(true),
             revoked: AtomicBool::new(false),
             quick_connect_polls: AtomicUsize::new(0),
             sessions: AtomicUsize::new(0),
@@ -85,6 +93,7 @@ impl Server {
             marks: Mutex::new(marks),
             playlists: Mutex::default(),
             entries: AtomicUsize::new(0),
+            office: Mutex::new(office::Office::new()),
             timers: Mutex::default(),
             lines: Mutex::default(),
             group: Mutex::new(Some(group::Group::new("Film night", "Ada"))),
@@ -112,6 +121,30 @@ impl Server {
     /// Offline, every connection is dropped without an answer.
     pub fn set_online(&self, online: bool) {
         self.state.online.store(online, Ordering::SeqCst);
+    }
+
+    pub fn allow_downloads(&self, on: bool) {
+        self.state.downloads.store(on, Ordering::SeqCst);
+    }
+
+    /// Where an item was left, in the server's own unit.
+    pub fn position(&self, id: &str) -> i64 {
+        self.state.marks.lock().unwrap().positions.get(id).copied().unwrap_or(0)
+    }
+
+    /// Has the account that is signed in run the server, or not.
+    pub fn set_administrator(&self, on: bool) {
+        self.state.office.lock().unwrap().users[0]["Policy"]["IsAdministrator"] = json!(on);
+    }
+
+    /// What the server answers to `GET /{path}`.
+    pub fn look(&self, path: &str) -> Value {
+        let parts: Vec<&str> = path.split('/').collect();
+        self.state.office.lock().unwrap().answer("GET", &parts, &HashMap::new(), &Value::Null).unwrap_or_default()
+    }
+
+    pub fn is_played(&self, id: &str) -> bool {
+        self.state.marks.lock().unwrap().played.contains(id)
     }
 
     pub fn revoke(&self) {
@@ -203,10 +236,12 @@ fn serve(mut stream: TcpStream, state: &State) -> std::io::Result<()> {
     state.log.lock().unwrap().push(format!("{} {}", request.method, request.path));
 
     let known = request.headers.get("authorization").is_some_and(|a| a.contains(TOKEN));
-    let open = ["/System/Info/Public", "/QuickConnect/", "/Users/Authenticate"];
+    let open = ["/System/Info/Public", "/QuickConnect/", "/Users/Authenticate", "/Users/Public", "/UserImage"];
     let allowed = known && !state.revoked.load(Ordering::SeqCst) || open.iter().any(|p| request.path.starts_with(p));
+    // Who else lives here needs no password.
+    let right = [("demo", "demo"), ("Mia", "")];
     let wrong = request.path == "/Users/AuthenticateByName"
-        && (request.body["Username"] != "demo" || request.body["Pw"] != "demo");
+        && !right.iter().any(|(name, word)| request.body["Username"] == *name && request.body["Pw"] == *word);
     if !allowed || wrong {
         return reply(&mut stream, "401 Unauthorized", "text/plain", b"");
     }
@@ -231,10 +266,28 @@ fn serve(mut stream: TcpStream, state: &State) -> std::io::Result<()> {
     if request.path.starts_with("/Audio/") && request.path.ends_with("/stream") {
         return video::song(&mut stream, request.headers.get("range").map(String::as_str));
     }
+    if request.path == "/UserImage" {
+        let id = request.query.get("userId").map_or("", String::as_str);
+        return reply(&mut stream, "200 OK", "image/png", &paint::picture(id, "Primary", 160));
+    }
     if request.path.contains("/Images/") {
         let width = request.query.get("maxWidth").and_then(|w| w.parse().ok()).unwrap_or(300);
         let part = |n| request.path.split('/').nth(n).unwrap_or_default();
         return reply(&mut stream, "200 OK", "image/png", &paint::picture(part(2), part(4), width));
+    }
+    if let Some(id) = request.path.strip_prefix("/Items/").and_then(|p| p.strip_suffix("/Download")) {
+        if !state.downloads.load(Ordering::SeqCst) {
+            return reply(&mut stream, "403 Forbidden", "text/plain", b"");
+        }
+        let path = state.pick(|i| i["Id"] == id).pop().map(|i| text(&i["Path"])).unwrap_or_default();
+        return reply(&mut stream, "200 OK", "application/octet-stream", &books::file(id, &path));
+    }
+    if request.path == "/System/Logs/Log" {
+        let line = |n: usize| {
+            format!("[2026-12-25 {:02}:{:02}:00.000 +00:00] [INF] Line {n} of the log\n", n / 60 % 24, n % 60)
+        };
+        let lines: String = (1..=400).map(line).collect();
+        return reply(&mut stream, "200 OK", "text/plain", lines.as_bytes());
     }
     let answer = state.answer(&request);
     // Only now, so that whoever sees it here can count on its effects.
@@ -398,12 +451,21 @@ impl State {
 
     fn answer(&self, r: &Request) -> Option<Value> {
         let parts: Vec<&str> = r.path.trim_matches('/').split('/').collect();
-        let auth =
-            || json!({ "User": { "Id": "user1", "Name": "demo" }, "AccessToken": TOKEN, "ServerId": "testserver" });
+        let auth = || {
+            let user = if r.body["Username"] == "Mia" { &people()[1] } else { &people()[0] };
+            json!({ "User": user, "AccessToken": TOKEN, "ServerId": "testserver" })
+        };
+        let names: Vec<String> = parts.iter().map(|p| decode(p)).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let office = self.office.lock().unwrap().answer(&r.method, &names, &r.query, &r.body);
+        if office.is_some() {
+            return office;
+        }
         Some(match (r.method.as_str(), parts.as_slice()) {
             ("GET", ["System", "Info", "Public"]) => {
                 json!({ "Id": "testserver", "ServerName": "Living Room", "Version": "10.11.0" })
             }
+            ("GET", ["Users", "Public"]) => json!(people()),
             ("GET", ["QuickConnect", "Enabled"]) => json!(true),
             ("POST", ["QuickConnect", "Initiate"]) => {
                 self.quick_connect_polls.store(0, Ordering::SeqCst);
@@ -421,6 +483,8 @@ impl State {
                 json!({ "Id": MUSIC, "Name": "Music", "Type": "CollectionFolder", "CollectionType": "music" }),
                 json!({ "Id": PLAYLISTS, "Name": "Playlists", "Type": "CollectionFolder", "CollectionType": "playlists" }),
                 json!({ "Id": COLLECTIONS, "Name": "Preserved Collections", "Type": "CollectionFolder", "CollectionType": "boxsets" }),
+                json!({ "Id": PHOTOS, "Name": "Photos", "Type": "CollectionFolder", "CollectionType": "homevideos" }),
+                json!({ "Id": BOOKS, "Name": "Books", "Type": "CollectionFolder", "CollectionType": "books" }),
                 json!({ "Id": LIVE, "Name": "Live TV", "Type": "UserView", "CollectionType": "livetv" }),
             ]),
             ("GET", ["Items"]) => self.query(r),
@@ -451,6 +515,8 @@ impl State {
                 let kind = match r.query.get("parentId").map(String::as_str) {
                     Some(MOVIES) => "Movie",
                     Some(MUSIC) => "MusicAlbum",
+                    Some(PHOTOS) => "Photo",
+                    Some(BOOKS) => "Book",
                     _ => "Series",
                 };
                 json!(self.pick(|i| i["Type"] == kind).into_iter().skip(5).take(20).collect::<Vec<_>>())
@@ -466,21 +532,26 @@ impl State {
                 json!(self.pick(|i| i["OwnerId"] == *id && i["Type"] == "Video"))
             }
             ("POST", ["Items", id, "PlaybackInfo"]) => {
-                let mut source = self.pick(|i| i["Id"] == *id).pop()?["MediaSources"][0].clone();
+                let mut sources = self.pick(|i| i["Id"] == *id).pop()?["MediaSources"].as_array()?.clone();
+                // Asked about one version, a server only answers for that.
+                let asked = &r.body["MediaSourceId"];
+                sources.retain(|s| asked.is_null() || s["Id"] == *asked);
                 let session = format!("session{}", self.sessions.fetch_add(1, Ordering::SeqCst) + 1);
-                let fits = source["Bitrate"].as_i64() <= r.body["MaxStreamingBitrate"].as_i64();
-                let direct = r.body["EnableDirectPlay"] == true && fits;
-                source["SupportsDirectPlay"] = json!(direct);
-                for s in source["MediaStreams"].as_array_mut()?.iter_mut().filter(|s| s["IsExternal"] == true) {
-                    s["DeliveryUrl"] = json!(format!("/Videos/{id}/{id}/Subtitles/{}/0/Stream.subrip", s["Index"]));
+                for source in &mut sources {
+                    let fits = source["Bitrate"].as_i64() <= r.body["MaxStreamingBitrate"].as_i64();
+                    let direct = r.body["EnableDirectPlay"] == true && fits;
+                    source["SupportsDirectPlay"] = json!(direct);
+                    for s in source["MediaStreams"].as_array_mut()?.iter_mut().filter(|s| s["IsExternal"] == true) {
+                        s["DeliveryUrl"] = json!(format!("/Videos/{id}/{id}/Subtitles/{}/0/Stream.subrip", s["Index"]));
+                    }
+                    if text(&source["Name"]) == "Aerial" {
+                        source["LiveStreamId"] = json!(format!("live-{session}"));
+                    }
+                    if !direct {
+                        convert(source, id, &session, &r.body, fits);
+                    }
                 }
-                if text(&source["Name"]) == "Aerial" {
-                    source["LiveStreamId"] = json!(format!("live-{session}"));
-                }
-                if !direct {
-                    convert(&mut source, id, &session, &r.body);
-                }
-                json!({ "MediaSources": [source], "PlaySessionId": session })
+                json!({ "MediaSources": sources, "PlaySessionId": session })
             }
             ("GET", ["LiveTv", "Channels"]) => page(self.pick(|i| i["Type"] == "TvChannel")),
             ("GET", ["LiveTv", "Programs"]) => {
@@ -515,7 +586,27 @@ impl State {
                 self.bodies.lock().unwrap().push((r.path.clone(), json!(r.query.get("liveStreamId"))));
                 Value::Null
             }
-            ("GET", ["UserItems", "Resume"]) => page(self.pick(|i| i["UserData"]["PlaybackPositionTicks"] != 0)),
+            ("GET", ["UserItems", "Resume"]) => {
+                let media = r.query.get("mediaTypes").map_or("Video", String::as_str);
+                page(self.pick(|i| {
+                    let kind = match i["Type"].as_str() {
+                        Some("Book") => "Book",
+                        Some("Audio" | "AudioBook") => "Audio",
+                        _ => "Video",
+                    };
+                    kind == media && i["UserData"]["PlaybackPositionTicks"] != 0
+                }))
+            }
+            ("POST", ["UserItems", id, "UserData"]) => {
+                let ticks = r.body["PlaybackPositionTicks"].as_i64()?;
+                let mut marks = self.marks.lock().unwrap();
+                marks.positions.insert((*id).into(), ticks);
+                if r.body["Played"] == false {
+                    marks.played.remove(*id);
+                }
+                drop(marks);
+                self.pick(|i| i["Id"] == *id).pop()?["UserData"].clone()
+            }
             ("GET", ["Shows", "NextUp"]) => page(
                 self.pick(|i| i["Type"] == "Episode" && i["IndexNumber"] == 4 && i["ParentIndexNumber"] == 1)
                     .into_iter()
@@ -562,10 +653,13 @@ impl State {
                 let mut marks = self.marks.lock().unwrap();
                 let set = if *kind == "UserFavoriteItems" { &mut marks.favorites } else { &mut marks.played };
                 if method == "POST" {
-                    set.insert((*id).into())
+                    set.insert((*id).into());
+                    if *kind == "UserPlayedItems" {
+                        marks.positions.remove(*id);
+                    }
                 } else {
-                    set.remove(*id)
-                };
+                    set.remove(*id);
+                }
                 drop(marks);
                 self.pick(|i| i["Id"] == *id).pop()?["UserData"].clone()
             }
@@ -691,6 +785,8 @@ impl State {
         let all = self.pick(|i| {
             kinds.split(',').any(|k| i["Type"] == k)
                 && named(i, r)
+                && (!parent.starts_with("photoalbum") || i["ParentId"] == parent)
+                && (parent != PHOTOS || i["OwnerId"].is_null())
                 && (i["Type"] != "Audio" || !parent.starts_with("album") || i["AlbumId"] == parent)
                 && artist
                     .is_none_or(|a| i["AlbumArtists"].as_array().is_some_and(|all| all.iter().any(|x| x["Id"] == *a)))
@@ -703,6 +799,13 @@ impl State {
     }
 }
 
+fn people() -> [Value; 2] {
+    [
+        json!({ "Id": "user1", "Name": "demo", "HasPassword": true }),
+        json!({ "Id": "user2", "Name": "Mia", "HasPassword": false, "PrimaryImageTag": "u1" }),
+    ]
+}
+
 /// Whether the item's name has what was searched for in it, if anything was.
 fn named(item: &Value, r: &Request) -> bool {
     r.query.get("searchTerm").is_none_or(|t| text(&item["Name"]).to_lowercase().contains(&t.to_lowercase()))
@@ -710,7 +813,7 @@ fn named(item: &Value, r: &Request) -> bool {
 
 /// Has a source converted, by the rules of a real server: one sound track, and no subtitles in
 /// the video. The profile says which kinds the player fetches as files; others are drawn in.
-fn convert(source: &mut Value, id: &str, session: &str, body: &Value) {
+fn convert(source: &mut Value, id: &str, session: &str, body: &Value, fits: bool) {
     // Numbers only count for the source they were meant for.
     let ours = body["MediaSourceId"] == source["Id"];
     let asked = |name: &str| body[name].as_i64().filter(|_| ours);
@@ -725,6 +828,10 @@ fn convert(source: &mut Value, id: &str, session: &str, body: &Value) {
         } else if subtitle == index.as_i64() {
             url += &format!("&SubtitleStreamIndex={index}&SubtitleMethod=Encode");
         }
+    }
+    url += "&VideoCodec=h264,hevc&AudioCodec=aac,ac3&VideoBitrate=7808000&AudioBitrate=192000";
+    if !fits {
+        url += "&TranscodeReasons=ContainerBitrateExceedsLimit";
     }
     source["TranscodingUrl"] = json!(url);
 }
@@ -778,6 +885,7 @@ fn catalogue(movies: usize) -> Vec<Value> {
         "Voyage",
         "Embers",
     ];
+    const STUDIOS: [&str; 5] = ["Blue Door", "Northlight", "Paper Lantern", "Salt & Stone", "Tidewater"];
     const GENRES: [&str; 8] =
         ["Drama", "Adventure", "Science Fiction", "Mystery", "Comedy", "Thriller", "Fantasy", "Romance"];
     const PLOT: &str = "When a lighthouse keeper finds a map to a town that no longer exists, an old promise pulls three \
@@ -811,7 +919,8 @@ fn catalogue(movies: usize) -> Vec<Value> {
     let common = |id: &str, name: &str, n: usize| {
         json!({
             "Id": id, "Name": name, "SortName": name.to_lowercase(), "Overview": PLOT,
-            "Genres": [GENRES[n % 8], GENRES[(n * 3 + 1) % 8]], "ProductionYear": 2026 - (n * 5 % 40),
+            "Genres": [GENRES[n % 8], GENRES[(n * 3 + 1) % 8]], "Studios": [{ "Name": STUDIOS[n * 3 % 5], "Id": "s" }],
+            "ProductionYear": 2026 - (n * 5 % 40),
             "CommunityRating": 6.0 + (n * 7 % 35) as f64 / 10.0, "OfficialRating": (["PG-13", "R", "PG", "TV-14"][n % 4]),
             "DateCreated": format!("2026-{:02}-{:02}T12:00:00.0000000Z", 12 - n / 28 % 12, 28 - n % 28),
             "ImageTags": { "Primary": "t1", "Thumb": "t1" }, "BackdropImageTags": ["b1"], "People": people,
@@ -842,6 +951,20 @@ fn catalogue(movies: usize) -> Vec<Value> {
                 "Type": "Subtitle", "Index": 6, "Codec": "subrip", "IsExternal": true,
                 "DisplayTitle": "Undefined - SUBRIP - External",
             }));
+        }
+        // And some are there twice, the smaller one second.
+        if n % 10 == 6 {
+            let mut small = film["MediaSources"][0].clone();
+            small["Id"] = json!(format!("{id}-small"));
+            small["Name"] = json!("Festival cut");
+            small["Bitrate"] = json!(6_000_000);
+            small["Size"] = json!(4_300_000_000i64);
+            small["MediaStreams"][0] = json!({
+                "Type": "Video", "Index": 0, "Codec": "h264", "Width": 1920, "Height": 1080, "VideoRangeType": "SDR",
+                "BitRate": 5_600_000, "Profile": "High", "RealFrameRate": 23.976, "BitDepth": 8,
+            });
+            film["MediaSources"][0]["Name"] = json!("4K");
+            film["MediaSources"].as_array_mut().expect("made above").push(small);
         }
         all.push(film);
     }
@@ -978,6 +1101,64 @@ fn catalogue(movies: usize) -> Vec<Value> {
             "OwnerId": "live", "People": [],
         });
         all.push(with(common(&id, name, n + 21), extra));
+    }
+    for (n, name) in ["Summer on the Coast", "The Old Harbour", "Winter Light"].iter().enumerate() {
+        all.push(json!({
+            "Id": format!("photoalbum{n}"), "Name": name, "SortName": name.to_lowercase(), "Type": "PhotoAlbum",
+            "ImageTags": { "Primary": "t1" }, "ChildCount": 16, "DateCreated": "2026-06-01T12:00:00.0000000Z",
+        }));
+    }
+    for n in 0..48 {
+        all.push(json!({
+            "Id": format!("photo{n:04}"), "Name": format!("IMG_{:04}", 2210 + n * 3), "SortName": format!("img_{:04}", 2210 + n * 3),
+            "Type": "Photo", "ParentId": format!("photoalbum{}", n / 16), "ImageTags": { "Primary": "t1" },
+            "Width": if n % 4 == 2 { 4000 } else { 6000 }, "Height": if n % 4 == 2 { 6000 } else { 4000 },
+            "PremiereDate": format!("2025-{:02}-{:02}T{:02}:15:00.0000000Z", 6 + n / 16, 1 + n % 28, 7 + n % 14),
+            "ProductionYear": 2025, "CameraMake": "NIKON CORPORATION", "CameraModel": "NIKON D750", "ExposureTime": 0.004,
+            "Aperture": 2.8, "IsoSpeedRating": 200, "FocalLength": 35.0, "DateCreated": "2026-06-01T12:00:00.0000000Z",
+            "Genres": if n % 3 == 0 { json!(["Sea"]) } else { json!([]) },
+        }));
+    }
+    let clip = common("clip0", "Evening Ferry", 3);
+    all.push(with(clip, json!({
+        "Type": "Video", "ParentId": "photoalbum0", "MediaSources": sources("clip0"), "RunTimeTicks": 95 * TICKS, "People": [],
+    })));
+    for (n, (name, end, pages)) in [
+        ("The Keeper's Log", "epub", 0),
+        ("Harbour Tales 1", "cbz", 24),
+        ("Tide Tables", "pdf", 3),
+        ("A Map of Nowhere", "mobi", 0),
+        ("Letters from the Ice", "epub", 0),
+        ("Harbour Tales 2", "cbz", 24),
+        ("Salt", "epub", 0),
+        ("The Second Lamp", "epub", 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("book{n}");
+        let mut item = common(&id, name, n + 7);
+        item["People"] =
+            json!([{ "Id": "person2", "Name": "Ines Valcourt", "Type": "Author", "PrimaryImageTag": "p" }]);
+        item["OfficialRating"] = Value::Null;
+        item["BackdropImageTags"] = json!([]);
+        let extra = json!({ "Type": "Book", "Path": format!("/books/{name}.{end}"), "PageCount": pages });
+        all.push(with(item, extra));
+    }
+    for (n, name) in ["The Keeper's Log, read aloud", "Salt, read aloud"].iter().enumerate() {
+        let id = format!("audiobook{n}");
+        let mut item = common(&id, name, n + 2);
+        item["People"] = json!([]);
+        item["OfficialRating"] = Value::Null;
+        item["BackdropImageTags"] = json!([]);
+        all.push(with(item, json!({
+            "Type": "AudioBook", "RunTimeTicks": (5 + n as i64) * 3600 * TICKS, "AlbumArtist": "Ines Valcourt", "Artists": ["Ines Valcourt"],
+            "MediaSources": [{
+                "Id": id, "Name": "Original", "Container": "m4b", "Bitrate": 128_000, "SupportsDirectPlay": true,
+                "SupportsTranscoding": true,
+                "MediaStreams": [{ "Type": "Audio", "Index": 0, "Codec": "aac", "Channels": 2, "DisplayTitle": "AAC - Stereo" }],
+            }],
+        })));
     }
     for p in &people {
         all.push(json!({

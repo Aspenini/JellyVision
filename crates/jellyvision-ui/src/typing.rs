@@ -1,6 +1,7 @@
 //! A keyboard on screen, for a controller. Nothing else needs it: a phone or tablet brings its own.
 
 use crate::icons::*;
+use crate::lang::{tr, trf};
 use crate::pad::{Pad, send};
 use crate::parts::{Room, round};
 use crate::state::Ui;
@@ -15,11 +16,15 @@ pub(crate) enum Field {
     Name,
     Password,
     Playlist,
+    /// The line of text a question asks for.
+    Asked,
 }
 
 impl Field {
     pub fn of(key: &str) -> Option<Self> {
-        [Self::Search, Self::Address, Self::Name, Self::Password, Self::Playlist].into_iter().find(|f| f.key() == key)
+        [Self::Search, Self::Address, Self::Name, Self::Password, Self::Playlist, Self::Asked]
+            .into_iter()
+            .find(|f| f.key() == key)
     }
 
     fn key(self) -> &'static str {
@@ -29,27 +34,30 @@ impl Field {
             Self::Name => "sign-in-name",
             Self::Password => "sign-in-password",
             Self::Playlist => "add-to-name",
+            Self::Asked => "asked",
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Self::Search => "Search",
-            Self::Address => "Server address",
-            Self::Name => "Name",
-            Self::Password => "Password",
-            Self::Playlist => "New playlist",
+            Self::Search => tr("Search"),
+            Self::Address => tr("Server address"),
+            Self::Name => tr("Name"),
+            Self::Password => tr("Password"),
+            Self::Playlist => tr("New playlist"),
+            Self::Asked => tr("Answer"),
         }
     }
 
     /// What finishing it leads to.
     fn done(self) -> &'static str {
         match self {
-            Self::Search => "Done",
-            Self::Address => "Connect",
-            Self::Name => "Next",
-            Self::Password => "Sign in",
-            Self::Playlist => "Create",
+            Self::Search => tr("Done"),
+            Self::Address => tr("Connect"),
+            Self::Name => tr("Next"),
+            Self::Password => tr("Sign in"),
+            Self::Playlist => tr("Create"),
+            Self::Asked => tr("Done"),
         }
     }
 }
@@ -57,7 +65,7 @@ impl Field {
 /// Opens the keyboard on screen for whoever has only a mouse. Keys and controllers pass it by: the
 /// first have a keyboard, and A on the field itself opens it for the second.
 pub(crate) fn opener(s: &Ui, key: &str, field: Field) -> El {
-    round(s, &format!("{key}-keys"), &KEYS, "Keyboard on screen", false)
+    round(s, &format!("{key}-keys"), &KEYS, tr("Keyboard on screen"), false)
         .focusable(false)
         .on_press(move |s: &mut Ui, tx: &mut Tx| s.type_into(field, tx))
 }
@@ -72,6 +80,7 @@ pub(crate) fn ways_out(input: El, field: Field) -> El {
         let page = match field {
             Field::Search => "page-search",
             Field::Playlist => "add-to",
+            Field::Asked => "asking",
             _ => "sign-in-page",
         };
         let at_start = |s: &mut Ui| s.edited(field).is_some_and(|e| e.focus == 0 && e.anchor == 0);
@@ -143,6 +152,7 @@ impl Ui {
             Field::Name => &mut self.sign_in.name,
             Field::Password => &mut self.sign_in.password,
             Field::Playlist => return self.new_playlist(),
+            Field::Asked => return self.asked(),
         })
     }
 
@@ -177,6 +187,7 @@ impl Ui {
             Field::Address => self.connect(),
             Field::Password => self.submit_password(),
             Field::Playlist => self.add_into_new(),
+            Field::Asked => self.answer(tx),
             Field::Search | Field::Name => {}
         }
     }
@@ -226,12 +237,18 @@ fn so_far(s: &Ui, field: Field) -> (String, String) {
             Some(a) => &a.name,
             None => return Default::default(),
         },
+        Field::Asked => match s.office.question() {
+            Some((edit, _)) => edit,
+            None => return Default::default(),
+        },
     };
     let (before, after) = edit.text.split_at_checked(edit.focus).unwrap_or((&edit.text, ""));
-    let shown = |part: &str| match field {
-        Field::Password => "•".repeat(part.chars().count()),
-        _ => part.to_owned(),
+    let secret = match field {
+        Field::Password => true,
+        Field::Asked => s.office.question().is_some_and(|q| q.1),
+        _ => false,
     };
+    let shown = |part: &str| if secret { "•".repeat(part.chars().count()) } else { part.to_owned() };
     let (before, after) = (shown(before), shown(after));
     let long = before.chars().count().saturating_sub(36);
     let before = if long > 0 { format!("…{}", before.chars().skip(long).collect::<String>()) } else { before };
@@ -283,32 +300,32 @@ pub(crate) fn view(s: &Ui, room: Room, typing: &Typing) -> El {
         .key("type-row-4")
         .gap(GAP)
         .child(
-            key("type-capital".into(), "Capital letter".into(), one, typing.capital)
+            key("type-capital".into(), tr("Capital letter").into(), one, typing.capital)
                 .child(icon(&UP, 20.0).color(if typing.capital { t.on_accent } else { t.text }))
                 .on_press(Ui::toggle_capital),
         )
         .child(
-            key("type-turn".into(), format!("More characters: {turned}"), one, false)
+            key("type-turn".into(), trf!("More characters: {turned}", turned = turned), one, false)
                 .child(text(turned).font(small).color(t.text))
                 .on_press(Ui::turn_keys),
         )
         .child(
-            key("type-space".into(), "Space".into(), wide(3.0), false)
-                .child(text("Space").font(font::META).color(t.soft))
+            key("type-space".into(), tr("Space").into(), wide(3.0), false)
+                .child(text(tr("Space")).font(font::META).color(t.soft))
                 .on_press(|s: &mut Ui| s.type_key(Key::Text(" ".into()))),
         )
         .child(
-            key("type-left".into(), "Back one letter".into(), one, false)
+            key("type-left".into(), tr("Back one letter").into(), one, false)
                 .child(picture(&LEFT))
                 .on_press(|s: &mut Ui| s.type_key(Key::Left)),
         )
         .child(
-            key("type-right".into(), "On one letter".into(), one, false)
+            key("type-right".into(), tr("On one letter").into(), one, false)
                 .child(picture(&RIGHT))
                 .on_press(|s: &mut Ui| s.type_key(Key::Right)),
         )
         .child(
-            key("type-erase".into(), "Delete".into(), one, false)
+            key("type-erase".into(), tr("Delete").into(), one, false)
                 .child(picture(&ERASE))
                 .on_press(|s: &mut Ui| s.type_key(Key::Backspace)),
         )
@@ -335,12 +352,12 @@ pub(crate) fn view(s: &Ui, room: Room, typing: &Typing) -> El {
                 .child(el().size(2.0, 22.0).mx(1.0).fill(t.accent).a11y_hidden())
                 .child(text(after).font(font::HEADING).color(t.text).truncate()),
         );
-    let hint = "X deletes  ·  Y is a space  ·  LB and RB move the caret  ·  Menu is the coloured key";
+    let hint = tr("X deletes  ·  Y is a space  ·  LB and RB move the caret  ·  Menu is the coloured key");
     let hint = (!room.narrow()).then(|| text(hint).font(font::META).color(t.faint).mt(4.0));
     let panel = col()
         .key("typing")
         .role("dialog")
-        .label("Keyboard")
+        .label(tr("Keyboard"))
         .w(w)
         .padding(16.0)
         .mb(12.0)

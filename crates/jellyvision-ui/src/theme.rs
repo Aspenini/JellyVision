@@ -1,3 +1,4 @@
+use crate::lang::later;
 use jellyvision_core::ThemeName;
 use rune::{Color, TextStyle};
 
@@ -16,10 +17,10 @@ pub struct Theme {
 }
 
 pub const THEMES: [(ThemeName, &str); 4] = [
-    (ThemeName::Midnight, "Midnight"),
-    (ThemeName::Oled, "Pure black"),
-    (ThemeName::Ember, "Ember"),
-    (ThemeName::Daylight, "Daylight"),
+    (ThemeName::Midnight, later("Midnight")),
+    (ThemeName::Oled, later("Pure black")),
+    (ThemeName::Ember, later("Ember")),
+    (ThemeName::Daylight, later("Daylight")),
 ];
 
 pub fn theme(name: ThemeName) -> Theme {

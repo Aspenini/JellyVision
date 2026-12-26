@@ -1,6 +1,7 @@
 //! What happens around a playing video: starting, reporting, skipping, going on to the next.
 
-use crate::pages::SPEEDS;
+use crate::lang::{tr, trf};
+use crate::pages::{PICTURES, SPEEDS};
 use crate::queue::Repeat;
 use crate::state::Ui;
 use jellyvision_core::api::{Ask, Repeating};
@@ -26,6 +27,8 @@ pub(crate) enum Menu {
     Speed,
     Chapters,
     Queue,
+    /// How the picture fits, which version it is, and what the player knows about it.
+    More,
 }
 
 /// A sound track or subtitles to pick from, whoever has them.
@@ -84,6 +87,8 @@ pub(crate) struct Watching {
     controls_until: f64,
     reported: Option<f64>,
     told: Told,
+    /// The version that plays or is to play. None until somebody has decided.
+    pub source: Option<String>,
     /// Where another device wants it to start.
     pub start_at: Option<f64>,
     skipped_intro: bool,
@@ -102,7 +107,7 @@ impl Watching {
         Self {
             id: item.id.clone(),
             title: crate::format::title(item).to_owned(),
-            music: item.kind == ItemKind::Audio,
+            music: item.kind.is_sound(),
             live: item.kind == ItemKind::TvChannel,
             item: item.clone(),
             lyrics: Vec::new(),
@@ -116,6 +121,7 @@ impl Watching {
             controls_until: clock + CONTROLS,
             reported: None,
             told: Told::default(),
+            source: None,
             start_at: None,
             skipped_intro: false,
             converting: false,
@@ -247,7 +253,8 @@ impl Watching {
     pub fn chapters(&self) -> Vec<(f64, String)> {
         let all = self.playback.as_ref().map_or(&[][..], |p| &p.item.chapters);
         let named = all.iter().enumerate().filter(|_| all.len() > 1).map(|(n, c)| {
-            let name = c.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| format!("Chapter {}", n + 1));
+            let name =
+                c.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| trf!("Chapter {n}", n = n + 1));
             (jellyvision_core::api::ticks_to_seconds(c.start_position_ticks), name)
         });
         named.collect()
@@ -270,7 +277,8 @@ impl Ui {
     /// Plays an item without touching the queue it may be from.
     pub(crate) fn start(&mut self, item: &Item, from_start: bool, tx: &mut Tx) {
         self.report_stop();
-        let watching = Watching::new(item, self.clock);
+        let mut watching = Watching::new(item, self.clock);
+        watching.source = self.versions.get(&item.id).cloned();
         let music = watching.music;
         self.listening &= music;
         self.watching = Some(watching);
@@ -300,6 +308,7 @@ impl Ui {
             show_subtitles: self.config.show_subtitles,
             audio,
             subtitle,
+            source: self.watching.as_ref().and_then(|w| w.source.clone()),
         };
         self.engine.send(Command::Play { item, quality: self.config.quality, from_start, transcode, want });
     }
@@ -332,6 +341,31 @@ impl Ui {
         }
     }
 
+    /// Goes on with another version of the same title, from the same place.
+    pub(crate) fn pick_version(&mut self, source: String) {
+        let Some(w) = &mut self.watching else { return };
+        w.menu = None;
+        if w.switching || w.playback.as_ref().is_some_and(|p| p.source == source) {
+            return;
+        }
+        w.switching = true;
+        // Whatever ailed the one before.
+        w.converting = false;
+        w.source = Some(source.clone());
+        let id = w.id.clone();
+        self.versions.insert(id.clone(), source);
+        self.ask_to_play(id, false, false, (None, None));
+    }
+
+    /// The next way to fit the picture to the screen.
+    fn cycle_picture(&mut self, tx: &mut Tx) {
+        let now = PICTURES.iter().position(|p| p.0 == self.config.picture).unwrap_or(0);
+        let (picture, name) = PICTURES[(now + 1) % PICTURES.len()];
+        self.configure(|c| c.picture = picture);
+        self.say(trf!("Picture: {how}", how = tr(name)));
+        self.show_controls(tx);
+    }
+
     /// The same by the number a stream has in the original. Without one, subtitles are off.
     pub(crate) fn pick_stream(&mut self, kind: TrackKind, stream: Option<i32>) {
         let Some(w) = &self.watching else { return };
@@ -353,6 +387,8 @@ impl Ui {
             return false;
         };
         let switched = std::mem::take(&mut w.switching);
+        // Whatever is asked for from here on is about this one.
+        w.source = Some(playback.source.clone());
         // A retry carries on from where the first attempt broke off, and so does another version.
         let start = if switched || w.converting && w.status.time > 0.0 {
             w.status.time
@@ -396,6 +432,7 @@ impl Ui {
         let Some(w) = &mut self.watching else { return };
         if std::mem::take(&mut w.switching) {
             // What was playing still is.
+            w.source = w.playback.as_ref().map(|p| p.source.clone());
             self.say(why);
         } else {
             w.error = Some(why);
@@ -506,7 +543,7 @@ impl Ui {
             Phase::Ended if shared => self.group_ended(),
             Phase::Ended if w.live => {
                 if w.error.is_none() {
-                    w.error = Some("The channel has stopped.".into());
+                    w.error = Some(tr("The channel has stopped.").into());
                     changed = true;
                 }
             }
@@ -722,7 +759,7 @@ impl Ui {
             Some(_) if kind == TrackKind::Subtitle => None,
             _ => all.first(),
         };
-        let off = || (Pick::None, "Subtitles off".into());
+        let off = || (Pick::None, tr("Subtitles off").into());
         let (pick, name) = match next {
             Some(c) => (c.pick, c.label.clone()),
             None if kind == TrackKind::Subtitle => off(),
@@ -740,7 +777,7 @@ impl Ui {
         let now = SPEEDS.iter().rposition(|s| *s <= w.status.speed + 0.01).unwrap_or(0);
         let speed = SPEEDS[now.saturating_add_signed(by).min(SPEEDS.len() - 1)];
         self.video.with(|p| p.set_speed(speed));
-        self.say(if speed == 1.0 { "Normal speed".into() } else { format!("Speed {speed}×") });
+        self.say(if speed == 1.0 { tr("Normal speed").into() } else { trf!("Speed {speed}×", speed = speed) });
         self.show_controls(tx);
     }
 
@@ -783,13 +820,15 @@ impl Ui {
                 key @ ("g" | "h") => {
                     self.delay_subtitles(if key == "g" { -0.1 } else { 0.1 });
                     let now = self.watching.as_ref().map_or(0.0, |w| w.subtitle_delay);
-                    self.say(format!("Subtitles {}", crate::format::offset(now)));
+                    self.say(trf!("Subtitles {time}", time = crate::format::offset(now)));
                 }
                 "+" | "=" => self.set_volume(volume + 5.0, tx),
                 "-" => self.set_volume(volume - 5.0, tx),
                 "<" => self.change_speed(-1, tx),
                 ">" => self.change_speed(1, tx),
                 "t" => self.meet(tx),
+                "z" if !self.listening => self.cycle_picture(tx),
+                "d" if !self.listening => self.inspecting = !self.inspecting,
                 "q" if self.queue.is_some() && !self.listening => {
                     if let Some(w) = &mut self.watching {
                         w.menu = if w.menu == Some(Menu::Queue) { None } else { Some(Menu::Queue) };

@@ -54,6 +54,15 @@ or *Keys and buttons* in the settings shows this list in the app.
 | Skip the intro, next, previous | `I`, `N`, `P` | |
 | Slower, faster | `<`, `>` | |
 | Queue, watch together | `Q`, `T` | |
+| Picture shape, playback details | `Z`, `D` | |
+
+| With photos and books | Keyboard | Controller |
+| --- | --- | --- |
+| Next, previous | arrows, Page Up, Page Down | D-pad |
+| Larger, smaller | `+`, `-` | RT, LT |
+| Slideshow (photos) | Space | Menu |
+| Move an enlarged picture, scroll a book | arrows | right stick |
+| Next, previous chapter | `N`, `P` | RB, LB |
 
 What has no button of its own is among the controls on screen: arrow or D-pad down, then pick. While
 an intro or the credits play, Enter or A takes the offer to skip them. A on a text field opens a
@@ -64,12 +73,29 @@ arrows above a row move along it, as does Shift with the wheel. In the player, a
 double click fills the screen and the wheel changes the volume. The button beside a text field opens the
 keyboard on screen.
 
+## What is in it
+
+Films, series, music, live television and recordings, photos, and books, with collections, playlists,
+watching together, and controlling other devices.
+
+Books in EPUB, PDF and CBZ open in the app. CBR, CB7, MOBI and AZW do not. Reading needs an account
+that may have files, which is a setting of the server.
+
+Accounts that run the server have a dashboard: what is going on, users, libraries, tasks, plugins,
+devices, keys, the server's settings, and its logs. Settings of a plugin that are more than a switch, a
+number or a line of text are changed on the server's own page in a browser.
+
+The interface is in English, and ready for other languages: each is one file, and
+[`crates/jellyvision-ui/lang`](crates/jellyvision-ui/lang/README.md) says how to add it. The setting for
+it shows up with the first one.
+
 ## How it is put together
 
 | Crate | What it does |
 | --- | --- |
 | `jellyvision-api` | Typed client for the parts of the Jellyfin API in use |
 | `jellyvision-cache` | SQLite store with full-text search, changes-only sync, artwork on disk |
+| `jellyvision-books` | Reads EPUB, CBZ and PDF files |
 | `jellyvision-core` | Settings and the background engine: the interface sends it `Command`s and picks up `Event`s |
 | `jellyvision-player` | The `Player` trait, and libmpv behind it |
 | `jellyvision-ui` | Pages, themes, navigation |

@@ -3,30 +3,129 @@ use super::scroller;
 use crate::acts::acts;
 use crate::art;
 use crate::icons::*;
+use crate::lang::{count, later, tr, trf};
 use crate::parts::{CAPTION, GAP, Room, Tile, choices, cover_height, empty, round};
 use crate::state::{Page, Shelf, Ui};
 use crate::theme::font;
-use jellyvision_core::{Card, Filter, Item, Part, Sort, View, api::UserData};
+use jellyvision_core::{Card, Filter, Item, ItemKind, Part, Sort, View, api::UserData};
 use rune::{Cursor, El, Tx, col, el, icon, row, text};
 
 const SORTS: [(Sort, &str); 5] = [
-    (Sort::Name, "Name"),
-    (Sort::Added, "Recently added"),
-    (Sort::Year, "Year"),
-    (Sort::Rating, "Rating"),
-    (Sort::Length, "Length"),
+    (Sort::Name, later("Name")),
+    (Sort::Added, later("Recently added")),
+    (Sort::Year, later("Year")),
+    (Sort::Rating, later("Rating")),
+    (Sort::Length, later("Length")),
 ];
 const FILTERS: [(Filter, &str); 5] = [
-    (Filter::All, "All"),
-    (Filter::Unwatched, "Unwatched"),
-    (Filter::Started, "Started"),
-    (Filter::Watched, "Watched"),
-    (Filter::Favorites, "Favourites"),
+    (Filter::All, later("All")),
+    (Filter::Unwatched, later("Unwatched")),
+    (Filter::Started, later("Started")),
+    (Filter::Watched, later("Watched")),
+    (Filter::Favorites, later("Favourites")),
 ];
 
 /// Nobody ticks off songs.
-const HEARD: [(Filter, &str); 2] = [(Filter::All, "All"), (Filter::Favorites, "Favourites")];
-const PARTS: [(Part, &str); 3] = [(Part::Titles, "Albums"), (Part::Artists, "Artists"), (Part::Songs, "Songs")];
+const HEARD: [(Filter, &str); 2] = [(Filter::All, later("All")), (Filter::Favorites, later("Favourites"))];
+/// Books are read rather than watched.
+const READ: [(Filter, &str); 5] = [
+    (Filter::All, later("All")),
+    (Filter::Unwatched, later("Unread")),
+    (Filter::Started, later("Started")),
+    (Filter::Watched, later("Read")),
+    (Filter::Favorites, later("Favourites")),
+];
+
+/// What a library is a library of, as far as it makes a difference here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Of {
+    Titles,
+    Music,
+    Photos,
+    Books,
+}
+
+impl Of {
+    fn library(s: &Ui, id: &str) -> Self {
+        let library = s.libraries.iter().find(|l| l.id == id);
+        match library.and_then(|l| l.collection_type.as_deref()) {
+            Some("music") => Self::Music,
+            Some("homevideos" | "photos") => Self::Photos,
+            Some("books") => Self::Books,
+            _ => Self::Titles,
+        }
+    }
+
+    fn parts(self) -> &'static [(Part, &'static str)] {
+        match self {
+            Self::Titles => &[],
+            Self::Music => {
+                const { &[(Part::Titles, later("Albums")), (Part::Artists, later("Artists")), (Part::Songs, later("Songs"))] }
+            }
+            Self::Photos => {
+                const {
+                    &[
+                        (Part::Titles, later("Everything")),
+                        (Part::Photos, later("Photos")),
+                        (Part::Videos, later("Videos")),
+                        (Part::Albums, later("Albums")),
+                    ]
+                }
+            }
+            Self::Books => {
+                const {
+                    &[
+                        (Part::Titles, later("Everything")),
+                        (Part::Books, later("Books")),
+                        (Part::AudioBooks, later("Audiobooks")),
+                    ]
+                }
+            }
+        }
+    }
+
+    fn sorts(self) -> Vec<(Sort, &'static str)> {
+        let fits = |s: &Sort| match self {
+            Self::Photos => !matches!(s, Sort::Rating | Sort::Length),
+            Self::Books => *s != Sort::Length,
+            _ => true,
+        };
+        let name = |s, name| if self == Self::Photos && s == Sort::Year { later("Date taken") } else { name };
+        SORTS.into_iter().filter(|(s, _)| fits(s)).map(|(s, n)| (s, name(s, n))).collect()
+    }
+
+    fn filters(self, part: Part) -> &'static [(Filter, &'static str)] {
+        match self {
+            Self::Titles => &FILTERS,
+            Self::Books => &READ,
+            Self::Photos if part == Part::Videos => &FILTERS,
+            Self::Music | Self::Photos => &HEARD,
+        }
+    }
+
+    /// All covers on a page are of one height, whatever is mixed there.
+    fn cover(self, part: Part, first: ItemKind, w: f32) -> f32 {
+        match self {
+            Self::Photos => w,
+            Self::Books if part != Part::AudioBooks => cover_height(ItemKind::Book, w),
+            _ => cover_height(first, w),
+        }
+    }
+
+    fn count(self, part: Part, n: usize) -> String {
+        match (self, part) {
+            (_, Part::Artists) => count("1 artist", "{n} artists", n),
+            (_, Part::Songs) => count("1 song", "{n} songs", n),
+            (_, Part::Photos) => count("1 photo", "{n} photos", n),
+            (_, Part::Videos) => count("1 video", "{n} videos", n),
+            (Self::Music, _) | (_, Part::Albums) => count("1 album", "{n} albums", n),
+            (_, Part::Books) => count("1 book", "{n} books", n),
+            (_, Part::AudioBooks) => count("1 audiobook", "{n} audiobooks", n),
+            (Self::Photos, _) => count("1 photo or video", "{n} photos and videos", n),
+            _ => count("1 title", "{n} titles", n),
+        }
+    }
+}
 
 /// Songs a queue takes from a list. Longer than anybody listens.
 const MOST: usize = 5000;
@@ -40,8 +139,99 @@ impl Ui {
     }
 }
 
+/// Where each letter begins, in the order they come. Whatever isn't one goes under `#`.
+pub(crate) fn letters(view: &View, cards: &[Card]) -> Vec<(char, usize)> {
+    let mut out: Vec<(char, usize)> = Vec::new();
+    if view.sort != Sort::Name {
+        return out;
+    }
+    for (n, card) in cards.iter().enumerate() {
+        let letter = sign(card.letter.unwrap_or('#'));
+        if out.iter().all(|(known, _)| *known != letter) {
+            out.push((letter, n));
+        }
+    }
+    out
+}
+
+/// The letter as it stands on the bar.
+fn sign(c: char) -> char {
+    if c.is_alphabetic() { c.to_uppercase().next().unwrap_or(c) } else { '#' }
+}
+
+impl Ui {
+    /// Shows the first title that starts with a letter, and goes there if asked to.
+    pub(crate) fn go_to_letter(&mut self, letter: char, go: bool, tx: &mut Tx) -> bool {
+        let Some(shelf) = &self.shelf else { return false };
+        let Some(&(_, first)) = shelf.letters.iter().find(|(l, _)| *l == sign(letter)) else { return false };
+        let Some(id) = shelf.cards.get(first).map(|c| c.id.clone()) else { return false };
+        let (key, songs) = (self.page().key(), shelf.view.part == Part::Songs);
+        let (count, kind, part) = (shelf.cards.len(), shelf.cards[0].kind, shelf.view.part);
+        let of = Of::library(self, &shelf.id);
+        let focus = go && tx.focus_visible();
+        tx.read_scroll_offset(key.clone(), move |s: &mut Ui, at, tx| {
+            let Some(at) = at else { return };
+            let room = s.room.get();
+            let (cols, high) = if songs {
+                (1, 60.0)
+            } else {
+                let (cols, w, _) = room.posters();
+                (cols, of.cover(part, kind, w) + CAPTION + GAP)
+            };
+            // Everything below the list's top is known, so that is found from the page's end.
+            let gap = if songs { 0.0 } else { GAP };
+            let list = count.div_ceil(cols) as f32 * high - gap;
+            let top = at.max[1] + room.h - room.foot() - list;
+            let y = top + (first / cols) as f32 * high - 24.0;
+            tx.scroll_to_instant(key, 0.0, y.clamp(0.0, at.max[1]));
+            if focus {
+                tx.focus_when_shown(if songs { format!("song-{first}") } else { id }, true);
+            }
+        });
+        true
+    }
+}
+
+/// Along the right edge: a press on a letter leads to where it begins.
+fn letter_bar(s: &Ui, room: Room, shelf: &Shelf) -> Option<El> {
+    let t = &s.theme;
+    if shelf.cards.len() < 40 || shelf.letters.len() < 3 {
+        return None;
+    }
+    let (above, below) = (12.0, if room.narrow() { 84.0 } else { 12.0 } + room.bar);
+    let wide = if room.narrow() { room.gutter } else { 27.0 };
+    let high = ((room.h - above - below) / shelf.letters.len() as f32).min(24.0);
+    let style = rune::TextStyle::new((high * 0.62).min(12.0), 600.0);
+    Some(
+        col()
+            .key("letters")
+            .role("navigation")
+            .label(tr("Go to a letter"))
+            .pin(None, Some(above), Some(0.0), None)
+            .w(wide)
+            .h(room.h - above - below)
+            .justify_center()
+            .children(shelf.letters.iter().map(|&(letter, _)| {
+                row()
+                    .key(format!("letter-{letter}"))
+                    .role("button")
+                    .label(letter.to_string())
+                    .size(wide, high)
+                    .center()
+                    .radius(7.0)
+                    .hover(t.text.alpha(0.12))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut Ui, tx: &mut Tx| {
+                        s.go_to_letter(letter, false, tx);
+                    })
+                    .child(text(letter.to_string()).font(style).color(t.soft))
+            })),
+    )
+}
+
 /// As much of a title as its card says.
-fn item_of(c: &Card) -> Item {
+pub(crate) fn item_of(c: &Card) -> Item {
     let music = c.music.as_deref().cloned().unwrap_or_default();
     let percentage = (c.progress > 0.0).then(|| f64::from(c.progress) * 100.0);
     Item {
@@ -143,32 +333,37 @@ fn narrow(s: &Ui, shelf: &Shelf) -> El {
         chip(format!("age-{a}"), a, v.age_rating.as_ref() == Some(a))
             .on_press(move |s: &mut Ui, tx: &mut Tx| s.arrange(|v| flip(&mut v.age_rating, to.clone()), tx))
     });
+    let studios = f.studios.iter().map(|x| {
+        let to = x.clone();
+        chip(format!("studio-{x}"), x, v.studio.as_ref() == Some(x))
+            .on_press(move |s: &mut Ui, tx: &mut Tx| s.arrange(|v| flip(&mut v.studio, to.clone()), tx))
+    });
     col()
         .key("narrow")
         .gap(16.0)
-        .children(line("Genre", genres.collect()))
-        .children(line("Decade", decades.collect()))
-        .children(line("Age rating", ages.collect()))
+        .children(line(tr("Genre"), genres.collect()))
+        .children(line(tr("Decade"), decades.collect()))
+        .children(line(tr("Age rating"), ages.collect()))
+        .children(line(tr("Studio"), studios.collect()))
 }
 
 pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
+    let page = shown(s, room, id);
+    let bar = s.shelf.as_ref().filter(|x| x.id == id).and_then(|shelf| letter_bar(s, room, shelf));
+    el().key("library").pin(Some(0.0), Some(0.0), None, None).size(room.w, room.h).child(page).children(bar)
+}
+
+fn shown(s: &Ui, room: Room, id: &str) -> El {
     let t = &s.theme;
     let name = s.libraries.iter().find(|l| l.id == id).map_or("", |l| l.name.as_str());
     let page = scroller(s, room, Page::Library(id.to_owned()).key());
     let Some(shelf) = s.shelf.as_ref().filter(|x| x.id == id) else { return page };
 
-    let music = s.libraries.iter().any(|l| l.id == id && l.collection_type.as_deref() == Some("music"));
+    let of = Of::library(s, id);
     let part = shelf.view.part;
-    let what = match (music, part) {
-        (_, Part::Artists) => "artist",
-        (_, Part::Songs) => "song",
-        (true, _) => "album",
-        _ => "title",
-    };
     let count = match (shelf.cards.len(), shelf.syncing) {
-        (n, true) => format!("{n} so far, still loading"),
-        (1, _) => format!("1 {what}"),
-        (n, _) => format!("{n} {what}s"),
+        (n, true) => trf!("{n} so far, still loading", n = n),
+        (n, _) => of.count(part, n),
     };
     let heading = row()
         .items_baseline()
@@ -177,11 +372,11 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
         .child(text(count).font(font::META).color(t.faint));
     let view = &shelf.view;
     let filter = view.filter;
-    let narrowed = [view.genre.is_some(), view.decade.is_some(), view.age_rating.is_some()];
+    let narrowed = [view.genre.is_some(), view.decade.is_some(), view.age_rating.is_some(), view.studio.is_some()];
     let narrowed = narrowed.into_iter().filter(|on| *on).count();
     let more = match narrowed {
-        0 => "Filters".to_owned(),
-        n => format!("Filters ({n})"),
+        0 => tr("Filters").to_owned(),
+        n => trf!("Filters ({n})", n = n),
     };
     let lit = s.filtering || narrowed > 0;
     let controls = row()
@@ -193,13 +388,22 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
                 .items_center()
                 .flex_wrap()
                 .max_w(room.content())
-                .child(choices(s, "sort", "Sort by", &SORTS, view.sort, |s, sort, tx| {
-                    s.arrange(|v| (v.sort, v.reversed) = (sort, false), tx)
-                }))
                 .child(
-                    round(s, "reverse", if view.reversed { &UP } else { &DOWN }, "The other way round", view.reversed)
-                        .size(38.0, 38.0)
-                        .on_press(|s: &mut Ui, tx: &mut Tx| s.arrange(|v| v.reversed = !v.reversed, tx)),
+                    choices(s, "sort", tr("Sort by"), &of.sorts(), view.sort, |s, sort, tx| {
+                        s.arrange(|v| (v.sort, v.reversed) = (sort, false), tx)
+                    })
+                    .max_w(room.content()),
+                )
+                .child(
+                    round(
+                        s,
+                        "reverse",
+                        if view.reversed { &UP } else { &DOWN },
+                        tr("The other way round"),
+                        view.reversed,
+                    )
+                    .size(38.0, 38.0)
+                    .on_press(|s: &mut Ui, tx: &mut Tx| s.arrange(|v| v.reversed = !v.reversed, tx)),
                 ),
         )
         .child(
@@ -207,9 +411,13 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
                 .gap(6.0)
                 .items_center()
                 .flex_wrap()
-                .child(choices(s, "filter", "Show", if music { &HEARD } else { &FILTERS }, filter, |s, filter, tx| {
-                    s.arrange(|v| v.filter = filter, tx)
-                }))
+                .max_w(room.content())
+                .child(
+                    choices(s, "filter", tr("Show"), of.filters(part), filter, |s, filter, tx| {
+                        s.arrange(|v| v.filter = filter, tx)
+                    })
+                    .max_w(room.content()),
+                )
                 .child(
                     row()
                         .key("filters")
@@ -230,23 +438,26 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
                         .child(text(more).font(font::META).color(t.text)),
                 )
                 .children((narrowed > 0).then(|| {
-                    round(s, "filters-clear", &CLOSE, "Clear the filters", false).size(38.0, 38.0).on_press(
+                    round(s, "filters-clear", &CLOSE, tr("Clear the filters"), false).size(38.0, 38.0).on_press(
                         |s: &mut Ui, tx: &mut Tx| {
-                            s.arrange(|v| (v.genre, v.decade, v.age_rating) = (None, None, None), tx)
+                            s.arrange(|v| (v.genre, v.decade, v.age_rating, v.studio) = (None, None, None, None), tx)
                         },
                     )
                 })),
         );
-    let parts = music.then(|| {
+    let parts = (!of.parts().is_empty()).then(|| {
         row()
             .gap(10.0)
             .items_center()
-            .child(choices(s, "part", "Look through", &PARTS, part, |s, part, tx| {
-                // Artists have neither a year nor a genre to go by.
-                s.arrange(|v| *v = View { part, ..View::default() }, tx)
-            }))
+            .child(
+                choices(s, "part", tr("Look through"), of.parts(), part, |s, part, tx| {
+                    // Artists have neither a year nor a genre to go by.
+                    s.arrange(|v| *v = View { part, ..View::default() }, tx)
+                })
+                .max_w(room.content()),
+            )
             .children((part == Part::Songs && !shelf.cards.is_empty()).then(|| {
-                round(s, "shuffle", &SHUFFLE, "Shuffle these songs", false)
+                round(s, "shuffle", &SHUFFLE, tr("Shuffle these songs"), false)
                     .size(38.0, 38.0)
                     .on_press(|s: &mut Ui, tx: &mut Tx| s.play_cards(0, true, tx))
             }))
@@ -258,21 +469,35 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
     if shelf.cards.is_empty() {
         let message = match (shelf.syncing, filter) {
             (false, _) if narrowed > 0 => {
-                empty(s, "Nothing matches these filters", "Take one of them away to see more of this library.")
+                empty(s, tr("Nothing matches these filters"), tr("Take one of them away to see more of this library."))
             }
             (true, _) => empty(
                 s,
-                "Loading this library",
-                "Titles appear here as they arrive. Next time they'll be here at once.",
+                tr("Loading this library"),
+                tr("Titles appear here as they arrive. Next time they'll be here at once."),
             ),
-            (_, Filter::All) => {
-                empty(s, "This library is empty", "Add something to it on your server and it will show up here.")
+            (_, Filter::All) => empty(
+                s,
+                tr("This library is empty"),
+                tr("Add something to it on your server and it will show up here."),
+            ),
+            (_, Filter::Unwatched) if of == Of::Books => {
+                empty(s, tr("Nothing left to read"), tr("You've read everything in this library."))
             }
-            (_, Filter::Unwatched) => empty(s, "Nothing left to watch", "You've seen everything in this library."),
-            (_, Filter::Watched) => empty(s, "Nothing watched yet", "What you've seen to the end shows up here."),
-            (_, Filter::Started) => empty(s, "Nothing begun", "Titles you've stopped in the middle of show up here."),
+            (_, Filter::Watched) if of == Of::Books => {
+                empty(s, tr("Nothing read yet"), tr("What you've read to the end shows up here."))
+            }
+            (_, Filter::Unwatched) => {
+                empty(s, tr("Nothing left to watch"), tr("You've seen everything in this library."))
+            }
+            (_, Filter::Watched) => {
+                empty(s, tr("Nothing watched yet"), tr("What you've seen to the end shows up here."))
+            }
+            (_, Filter::Started) => {
+                empty(s, tr("Nothing begun"), tr("Titles you've stopped in the middle of show up here."))
+            }
             (_, Filter::Favorites) => {
-                empty(s, "No favourites yet", "Mark a title with the heart on its page to find it here.")
+                empty(s, tr("No favourites yet"), tr("Mark a title with the heart on its page to find it here."))
             }
         };
         return page.child(row().pl(room.left()).pt(40.0).child(message));
@@ -282,7 +507,7 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
         return page.child(songs(s, room, shelf)).child(el().h(room.foot()));
     }
     let (cols, w, _) = room.posters();
-    let h = cover_height(shelf.cards[0].kind, w);
+    let h = of.cover(part, shelf.cards[0].kind, w);
     page.child(
         col()
             .key("grid")
@@ -296,9 +521,9 @@ pub(super) fn view(s: &Ui, room: Room, id: &str) -> El {
                 |s: &Ui, i| s.shelf.as_ref().and_then(|x| Some(x.cards.get(i)?.id.as_str())).unwrap_or_default().into(),
                 move |s: &Ui, i| {
                     let Some(card) = s.shelf.as_ref().and_then(|x| x.cards.get(i)) else { return el() };
-                    let id = card.id.clone();
+                    let open = item_of(card);
                     acts(Tile::card(s, card, w).build(s, w, h), &item_of(card))
-                        .on_press(move |s: &mut Ui, tx: &mut Tx| s.open(Page::Detail(id.clone()), tx))
+                        .on_press(move |s: &mut Ui, tx: &mut Tx| s.enter(&open, tx))
                 },
             )
             .virtual_grid_cols(cols)

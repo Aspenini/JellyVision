@@ -2,6 +2,7 @@
 
 use super::settings::field;
 use crate::icons::*;
+use crate::lang::{tr, trf};
 use crate::parts::{Room, button};
 use crate::state::Ui;
 use crate::theme::font;
@@ -58,7 +59,7 @@ pub(super) fn view(s: &Ui, room: Room, a: &Adding) -> El {
     let w = (room.w - 40.0).min(440.0);
     let inner = w - 48.0;
     let known = match &a.playlists {
-        None => col().child(text("Asking the server for your playlists.").font(font::BODY).color(t.soft)),
+        None => col().child(text(tr("Asking the server for your playlists.")).font(font::BODY).color(t.soft)),
         Some(all) => col()
             .key("add-to-list")
             .max_h((room.h - 400.0).max(120.0))
@@ -68,7 +69,7 @@ pub(super) fn view(s: &Ui, room: Room, a: &Adding) -> El {
                 row()
                     .key(format!("add-to-{}", p.id))
                     .role("button")
-                    .label(format!("Add to {}", p.name))
+                    .label(trf!("Add to {name}", name = p.name))
                     .w(inner)
                     .h(46.0)
                     .px(12.0)
@@ -87,7 +88,7 @@ pub(super) fn view(s: &Ui, room: Room, a: &Adding) -> El {
     let dialog = col()
         .key("add-to")
         .role("dialog")
-        .label(format!("Add {} to a playlist", a.title))
+        .label(trf!("Add {title} to a playlist", title = a.title))
         .w(w)
         .padding(24.0)
         .gap(16.0)
@@ -98,13 +99,13 @@ pub(super) fn view(s: &Ui, room: Room, a: &Adding) -> El {
         .modal(true, |s: &mut Ui| s.adding = None)
         .directional_focus()
         .on_button(crate::parts::side_closes)
-        .child(text("Add to a playlist").font(font::HEADING).color(t.text))
+        .child(text(tr("Add to a playlist")).font(font::HEADING).color(t.text))
         .child(text(a.title.clone()).font(font::BODY).color(t.soft).max_w(inner).truncate())
         .child(field(
             s,
             "add-to-name",
-            "New playlist",
-            "Its name",
+            tr("New playlist"),
+            tr("Its name"),
             &a.name,
             |s| match &mut s.adding {
                 Some(a) => &mut a.name,
@@ -116,8 +117,8 @@ pub(super) fn view(s: &Ui, room: Room, a: &Adding) -> El {
         .child(
             row()
                 .gap(10.0)
-                .child(button(s, "add-to-create", None, "Create", true).on_press(Ui::add_into_new))
-                .child(button(s, "add-to-cancel", None, "Cancel", false).on_press(|s: &mut Ui| s.adding = None)),
+                .child(button(s, "add-to-create", None, tr("Create"), true).on_press(Ui::add_into_new))
+                .child(button(s, "add-to-cancel", None, tr("Cancel"), false).on_press(|s: &mut Ui| s.adding = None)),
         )
         .child(known);
     el().key("add-to-back")

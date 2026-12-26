@@ -1,6 +1,6 @@
 use crate::{
     ApiError, AuthResult, ImageRef, Item, ItemPage, MediaSegment, MediaSource, PlaybackInfo, PlaybackReport,
-    PublicInfo, QuickConnect, SegmentPage, Session, Timer, UserData,
+    PublicInfo, QuickConnect, SegmentPage, Session, Timer, User, UserData,
 };
 use bytes::Bytes;
 use reqwest::{Method, RequestBuilder, Url};
@@ -10,10 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// What a grid or list needs.
-const LIST_FIELDS: &str = "SortName,Overview,Genres,DateCreated,ParentId,ChildCount";
+const LIST_FIELDS: &str = "SortName,Overview,Genres,Studios,DateCreated,ParentId,ChildCount,Width,Height";
 /// What a detail page needs on top.
-const DETAIL_FIELDS: &str = "SortName,Overview,Genres,DateCreated,ParentId,ChildCount,People,Taglines,MediaSources,Chapters,Trickplay,\
-     RemoteTrailers";
+const DETAIL_FIELDS: &str = "SortName,Overview,Genres,Studios,DateCreated,ParentId,ChildCount,Width,Height,People,Taglines,\
+     MediaSources,Chapters,Trickplay,RemoteTrailers";
 
 /// How this installation introduces itself to the server.
 #[derive(Clone, Debug)]
@@ -133,7 +133,7 @@ impl Client {
         self.0.base.join(path.trim_start_matches('/')).map_err(|_| ApiError::BadUrl)
     }
 
-    fn request(&self, method: Method, path: &str) -> Result<RequestBuilder, ApiError> {
+    pub(crate) fn request(&self, method: Method, path: &str) -> Result<RequestBuilder, ApiError> {
         Ok(self.0.http.request(method, self.url(path)?).header("Authorization", self.authorization()))
     }
 
@@ -166,6 +166,11 @@ impl Client {
         let body = json!({ "Username": name, "Pw": password });
         let request = self.request(Method::POST, "Users/AuthenticateByName")?.json(&body);
         Ok(request.send().await?.error_for_status()?.json().await?)
+    }
+
+    /// Those the server lets everybody see before they have signed in.
+    pub async fn public_users(&self) -> Result<Vec<User>, ApiError> {
+        self.get("Users/Public", &[]).await
     }
 
     pub async fn quick_connect_enabled(&self) -> Result<bool, ApiError> {
@@ -227,6 +232,18 @@ impl Client {
     /// The titles in a collection, in the order it is set to show them.
     pub async fn collection(&self, id: &str) -> Result<Vec<Item>, ApiError> {
         let query = [("userId", self.user()?), ("parentId", id), ("fields", LIST_FIELDS)];
+        Ok(self.get::<ItemPage>("Items", &query).await?.items)
+    }
+
+    /// The photos, videos and albums in an album of photos.
+    pub async fn photos_in(&self, album: &str) -> Result<Vec<Item>, ApiError> {
+        let query = [
+            ("userId", self.user()?),
+            ("parentId", album),
+            ("includeItemTypes", "Photo,Video,PhotoAlbum"),
+            ("sortBy", "IsFolder,SortName"),
+            ("fields", LIST_FIELDS),
+        ];
         Ok(self.get::<ItemPage>("Items", &query).await?.items)
     }
 
@@ -372,9 +389,10 @@ impl Client {
         Ok(self.get::<ItemPage>("Persons", &query).await?.items)
     }
 
-    pub async fn resume(&self, limit: usize) -> Result<Vec<Item>, ApiError> {
+    /// What was begun of a kind of media: "Video", "Audio" or "Book".
+    pub async fn resume(&self, media: &str, limit: usize) -> Result<Vec<Item>, ApiError> {
         let limit = limit.to_string();
-        let query = [("userId", self.user()?), ("limit", &*limit), ("mediaTypes", "Video"), ("fields", LIST_FIELDS)];
+        let query = [("userId", self.user()?), ("limit", &*limit), ("mediaTypes", media), ("fields", LIST_FIELDS)];
         Ok(self.get::<ItemPage>("UserItems/Resume", &query).await?.items)
     }
 
@@ -429,6 +447,12 @@ impl Client {
             let request = self.request(Method::GET, &path)?.query(&[("mediaSourceId", &*image.tag)]);
             return Ok(request.send().await?.error_for_status()?.bytes().await?);
         }
+        if image.kind == crate::ImageKind::User {
+            // Those come as they were uploaded.
+            let request = self.request(Method::GET, "UserImage")?;
+            let request = request.query(&[("userId", &*image.item), ("tag", &*image.tag)]);
+            return Ok(request.send().await?.error_for_status()?.bytes().await?);
+        }
         let width = image.width.to_string();
         // Logos need their transparency; everything else is smallest as WebP.
         let format = if image.kind == crate::ImageKind::Logo { "Png" } else { "Webp" };
@@ -446,6 +470,22 @@ impl Client {
 
     pub async fn set_played(&self, id: &str, on: bool) -> Result<UserData, ApiError> {
         self.mark(&format!("UserPlayedItems/{id}"), on).await
+    }
+
+    /// How far somebody has come in something that isn't played, such as a book.
+    pub async fn save_position(&self, id: &str, ticks: i64) -> Result<UserData, ApiError> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let body = json!({ "PlaybackPositionTicks": ticks, "Played": false,
+            "LastPlayedDate": crate::stamp(now.as_secs() as i64) });
+        let request = self.request(Method::POST, &format!("UserItems/{id}/UserData"))?;
+        let request = request.query(&[("userId", self.user()?)]).json(&body);
+        Ok(request.send().await?.error_for_status()?.json().await?)
+    }
+
+    /// The file of an item, as it is on the server.
+    pub async fn download(&self, id: &str) -> Result<Download, ApiError> {
+        let response = self.request(Method::GET, &format!("Items/{id}/Download"))?.send().await?.error_for_status()?;
+        Ok(Download { status: response.status().as_u16(), headers: Vec::new(), response })
     }
 
     async fn mark(&self, path: &str, on: bool) -> Result<UserData, ApiError> {
@@ -636,7 +676,7 @@ impl Client {
 
     /// The original file, byte for byte. Authorised by header.
     pub fn direct_url(&self, item: &Item, source: &MediaSource, session: Option<&str>) -> Result<Url, ApiError> {
-        let kind = if item.kind == crate::ItemKind::Audio { "Audio" } else { "Videos" };
+        let kind = if item.kind.is_sound() { "Audio" } else { "Videos" };
         let mut url = self.url(&format!("{kind}/{}/stream", item.id))?;
         let mut q = url.query_pairs_mut();
         q.append_pair("static", "true").append_pair("mediaSourceId", &source.id);
@@ -733,6 +773,11 @@ pub struct Download {
 }
 
 impl Download {
+    /// In bytes, if the server says so in advance.
+    pub fn size(&self) -> Option<u64> {
+        self.response.content_length()
+    }
+
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, ApiError> {
         Ok(self.response.chunk().await?)
     }

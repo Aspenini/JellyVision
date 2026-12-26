@@ -47,6 +47,10 @@ pub enum ItemKind {
     TvChannel,
     /// Something on television, between two times.
     Program,
+    Photo,
+    PhotoAlbum,
+    Book,
+    AudioBook,
     #[default]
     #[serde(other)]
     Other,
@@ -56,6 +60,11 @@ impl ItemKind {
     /// Music comes with square covers, and plays while something else is on screen.
     pub fn is_music(self) -> bool {
         matches!(self, Self::Audio | Self::MusicAlbum | Self::MusicArtist)
+    }
+
+    /// Whether there is only something to hear.
+    pub fn is_sound(self) -> bool {
+        matches!(self, Self::Audio | Self::AudioBook)
     }
 
     /// Whether pressing Play on the item itself starts something.
@@ -68,6 +77,7 @@ impl ItemKind {
                 | Self::Trailer
                 | Self::MusicVideo
                 | Self::Audio
+                | Self::AudioBook
                 | Self::TvChannel
         )
     }
@@ -92,6 +102,10 @@ impl ItemKind {
             Self::UserView => "UserView",
             Self::TvChannel => "TvChannel",
             Self::Program => "Program",
+            Self::Photo => "Photo",
+            Self::PhotoAlbum => "PhotoAlbum",
+            Self::Book => "Book",
+            Self::AudioBook => "AudioBook",
             Self::Other => "Other",
         }
     }
@@ -114,6 +128,10 @@ impl ItemKind {
             "Folder" => Self::Folder,
             "CollectionFolder" => Self::CollectionFolder,
             "UserView" => Self::UserView,
+            "Photo" => Self::Photo,
+            "PhotoAlbum" => Self::PhotoAlbum,
+            "Book" => Self::Book,
+            "AudioBook" => Self::AudioBook,
             _ => Self::Other,
         }
     }
@@ -168,6 +186,12 @@ pub struct MediaStream {
     pub width: Option<i32>,
     pub height: Option<i32>,
     pub channels: Option<i32>,
+    pub sample_rate: Option<i32>,
+    /// Bits a second.
+    pub bit_rate: Option<i64>,
+    pub bit_depth: Option<i32>,
+    pub profile: Option<String>,
+    pub real_frame_rate: Option<f32>,
     /// `SDR`, `HDR10`, `DOVIWithHDR10`, `HLG`, ...
     pub video_range_type: Option<String>,
     /// Server-relative address of the subtitles as a file, where the player has to fetch them.
@@ -216,6 +240,8 @@ pub struct Item {
     pub taglines: Vec<String>,
     #[serde(deserialize_with = "or_default")]
     pub genres: Vec<String>,
+    #[serde(deserialize_with = "or_default")]
+    pub studios: Vec<Named>,
     pub production_year: Option<i32>,
     pub end_date: Option<String>,
     pub status: Option<String>,
@@ -260,6 +286,18 @@ pub struct Item {
     #[serde(deserialize_with = "or_default")]
     pub artists: Vec<String>,
     pub has_lyrics: Option<bool>,
+    /// Of a photo, in pixels.
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    /// What a photo was taken with, and how.
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    /// Seconds.
+    pub exposure_time: Option<f64>,
+    /// Millimetres.
+    pub focal_length: Option<f64>,
+    pub aperture: Option<f64>,
+    pub iso_speed_rating: Option<i32>,
     /// As people know it: "5", or "5.1".
     pub channel_number: Option<String>,
     pub channel_id: Option<String>,
@@ -416,6 +454,9 @@ pub struct User {
     pub id: String,
     #[serde(deserialize_with = "or_default")]
     pub name: String,
+    pub primary_image_tag: Option<String>,
+    /// Without one, the name is enough to sign in.
+    pub has_password: Option<bool>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -535,6 +576,8 @@ pub enum ImageKind {
     Backdrop,
     Thumb,
     Logo,
+    /// Of a person with an account. The item in [`ImageRef`] is then their id.
+    User,
     /// A sheet of a video's small pictures, taken every so many milliseconds. It has no tag of
     /// its own: the one in [`ImageRef`] is the media source's id.
     Trickplay {
@@ -550,6 +593,7 @@ impl ImageKind {
             Self::Backdrop => "Backdrop",
             Self::Thumb => "Thumb",
             Self::Logo => "Logo",
+            Self::User => "User",
             Self::Trickplay { .. } => "Trickplay",
         }
     }

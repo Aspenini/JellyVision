@@ -13,6 +13,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958
 jiff = "1.1.1"
 
 jellyvision-api = { path = "crates/jellyvision-api" }
+jellyvision-books = { path = "crates/jellyvision-books" }
 jellyvision-cache = { path = "crates/jellyvision-cache" }
 jellyvision-core = { path = "crates/jellyvision-core" }
 jellyvision-player = { path = "crates/jellyvision-player" }
@@ -30,6 +31,10 @@ debug = false
 [profile.dev.package.rune-runtime-paint]
 opt-level = 1
 debug-assertions = false
+
+# It paints its pictures while tests wait for them.
+[profile.dev.package.jellyvision-testserver]
+opt-level = 2
 
 [profile.dev]
 debug = "line-tables-only"

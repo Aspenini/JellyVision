@@ -1,12 +1,14 @@
+use crate::lang::{later, tr, trf};
+use jellyvision_core::api::MediaSource;
 use jellyvision_core::{Item, ItemKind};
 
 /// `1 h 52 min`, or `42 min` under an hour.
 pub fn runtime(seconds: f64) -> String {
     let minutes = (seconds / 60.0).round().max(1.0) as u64;
     match (minutes / 60, minutes % 60) {
-        (0, m) => format!("{m} min"),
-        (h, 0) => format!("{h} h"),
-        (h, m) => format!("{h} h {m} min"),
+        (0, m) => trf!("{m} min", m = m),
+        (h, 0) => trf!("{h} h", h = h),
+        (h, m) => trf!("{h} h {m} min", h = h, m = m),
     }
 }
 
@@ -35,14 +37,53 @@ pub fn time(seconds: i64) -> String {
     local(seconds, "%H:%M")
 }
 
+const MONTHS: [&str; 12] = [
+    later("January"),
+    later("February"),
+    later("March"),
+    later("April"),
+    later("May"),
+    later("June"),
+    later("July"),
+    later("August"),
+    later("September"),
+    later("October"),
+    later("November"),
+    later("December"),
+];
+
 /// `Friday`
 pub fn weekday(seconds: i64) -> String {
-    local(seconds, "%A")
+    tr(&local(seconds, "%A")).to_owned()
 }
 
 /// `Friday, 2 January`
 pub fn date(seconds: i64) -> String {
-    local(seconds, "%A, %-d %B")
+    let (day, month) = (local(seconds, "%-d"), local(seconds, "%B"));
+    trf!("{weekday}, {day} {month}", weekday = weekday(seconds), day = day, month = tr(&month))
+}
+
+/// Seconds since 1970, from what the server writes.
+pub fn moment(date: &str) -> Option<i64> {
+    date.parse::<jiff::Timestamp>().ok().map(|t| t.as_second())
+}
+
+/// `2 January 2026, 18:30`. A camera's clock is taken as it is: the server knows no zone for it.
+pub fn day_and_time(seconds: i64) -> String {
+    said(seconds, jiff::tz::TimeZone::UTC)
+}
+
+fn said(seconds: i64, zone: jiff::tz::TimeZone) -> String {
+    let time = jiff::Timestamp::from_second(seconds).unwrap_or_default().to_zoned_datetime(zone);
+    let month = tr(MONTHS[time.month().clamp(1, 12) as usize - 1]);
+    let clock = time.strftime("%H:%M");
+    trf!("{day} {month} {year}, {time}", day = time.day(), month = month, year = time.year(), time = clock)
+}
+
+/// `2 January 2026, 18:30`, here, from what the server writes. Empty for never.
+pub fn when(date: &str) -> String {
+    // The server's never is the year 1.
+    moment(date).filter(|t| *t > 0).map(|t| said(t, jiff::tz::TimeZone::system())).unwrap_or_default()
 }
 
 /// `+0.25 s`, `−1.50 s`, or `0 s`.
@@ -52,12 +93,39 @@ pub fn offset(seconds: f64) -> String {
     if shown == 0.0 { "0 s".into() } else { format!("{shown:+.2} s").replace('-', "−") }
 }
 
+/// What somebody did for a title, from the server's word for it.
+pub fn part_of(kind: &str) -> &str {
+    match kind {
+        "Actor" => tr("Actor"),
+        "GuestStar" => tr("Guest star"),
+        "Director" => tr("Director"),
+        "Writer" => tr("Writer"),
+        "Producer" => tr("Producer"),
+        "Creator" => tr("Creator"),
+        "Composer" => tr("Composer"),
+        "Conductor" => tr("Conductor"),
+        "Lyricist" => tr("Lyricist"),
+        "Arranger" => tr("Arranger"),
+        "Author" => tr("Author"),
+        "Narrator" => tr("Narrator"),
+        "Illustrator" => tr("Illustrator"),
+        "Translator" => tr("Translator"),
+        "Editor" => tr("Editor"),
+        "Penciller" => tr("Pencils"),
+        "Inker" => tr("Inks"),
+        "Letterer" => tr("Lettering"),
+        "Colorist" => tr("Colours"),
+        "CoverArtist" => tr("Cover"),
+        other => other,
+    }
+}
+
 /// `S2 E5`, for episodes that know where they belong.
 pub fn episode_number(item: &Item) -> Option<String> {
     Some(match (item.parent_index_number, item.index_number?) {
-        (Some(0), e) => format!("Special {e}"),
+        (Some(0), e) => trf!("Special {e}", e = e),
         (Some(s), e) => format!("S{s} E{e}"),
-        (None, e) => format!("Episode {e}"),
+        (None, e) => trf!("Episode {e}", e = e),
     })
 }
 
@@ -71,6 +139,7 @@ pub fn title(item: &Item) -> &str {
 
 /// Everybody on a song, or whose album it is.
 pub fn artists(item: &Item) -> String {
+    // Of a recorded book it is who wrote it, and maybe who reads.
     let own = item.album_artist.clone().filter(|_| item.kind == ItemKind::MusicAlbum || item.artists.is_empty());
     own.unwrap_or_else(|| item.artists.join(", "))
 }
@@ -78,24 +147,36 @@ pub fn artists(item: &Item) -> String {
 /// What kind of extra something is, in words.
 pub fn extra(item: &Item) -> &'static str {
     match item.extra_type.as_deref() {
-        Some("Trailer") => "Trailer",
-        Some("BehindTheScenes") => "Behind the scenes",
-        Some("DeletedScene") => "Deleted scene",
-        Some("Interview") => "Interview",
-        Some("Scene") => "Scene",
-        Some("Sample") => "Sample",
-        Some("Featurette") => "Featurette",
-        Some("Short") => "Short film",
-        Some("ThemeVideo") => "Theme video",
-        _ if item.kind == ItemKind::Trailer => "Trailer",
-        _ => "Extra",
+        Some("Trailer") => tr("Trailer"),
+        Some("BehindTheScenes") => tr("Behind the scenes"),
+        Some("DeletedScene") => tr("Deleted scene"),
+        Some("Interview") => tr("Interview"),
+        Some("Scene") => tr("Scene"),
+        Some("Sample") => tr("Sample"),
+        Some("Featurette") => tr("Featurette"),
+        Some("Short") => tr("Short film"),
+        Some("ThemeVideo") => tr("Theme video"),
+        _ if item.kind == ItemKind::Trailer => tr("Trailer"),
+        _ => tr("Extra"),
+    }
+}
+
+/// What pressing the tick does.
+pub fn mark(item: &Item) -> &'static str {
+    match (item.kind, item.user_data.played) {
+        (ItemKind::Book, true) => tr("Mark as unread"),
+        (ItemKind::Book, false) => tr("Mark as read"),
+        (ItemKind::AudioBook, true) => tr("Mark as not heard"),
+        (ItemKind::AudioBook, false) => tr("Mark as heard"),
+        (_, true) => tr("Mark as unwatched"),
+        (_, false) => tr("Mark as watched"),
     }
 }
 
 pub fn left(item: &Item) -> Option<String> {
     let progress = f64::from(item.progress());
     let total = item.runtime_seconds()?;
-    (progress > 0.0).then(|| format!("{} left", runtime(total * (1.0 - progress))))
+    (progress > 0.0).then(|| trf!("{time} left", time = runtime(total * (1.0 - progress))))
 }
 
 /// Year, length, age rating and score, as far as they are known.
@@ -112,9 +193,34 @@ pub fn facts(item: &Item) -> Vec<String> {
     out
 }
 
-/// `4K HDR10 · HEVC · 5.1` from the first source's streams.
-pub fn technical(item: &Item) -> Vec<String> {
-    let Some(source) = item.media_sources.first() else { return Vec::new() };
+/// `24.5 GB`
+pub fn size(bytes: i64) -> String {
+    match bytes as f64 {
+        b if b >= 1e12 => trf!("{n} TB", n = format!("{:.2}", b / 1e12)),
+        b if b >= 1e9 => trf!("{n} GB", n = format!("{:.1}", b / 1e9)),
+        b if b >= 1e6 => trf!("{n} MB", n = format!("{:.0}", b / 1e6)),
+        b => trf!("{n} kB", n = (b / 1e3).ceil()),
+    }
+}
+
+/// `32.0 Mbit/s`
+pub fn bitrate(bits: f64) -> String {
+    if bits >= 1e6 { format!("{:.1} Mbit/s", bits / 1e6) } else { format!("{:.0} kbit/s", bits / 1e3) }
+}
+
+/// What tells one version of a title from the others.
+pub fn version(source: &MediaSource) -> String {
+    let facts = technical(source);
+    let known = facts.iter().take(3).cloned().collect::<Vec<_>>().join(" ");
+    match source.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        Some(name) if known.is_empty() || facts.iter().any(|f| f.eq_ignore_ascii_case(name)) => name.to_owned(),
+        Some(name) => format!("{name}  ·  {known}"),
+        None => known,
+    }
+}
+
+/// `4K HDR10 · HEVC · 5.1` from a source's streams.
+pub fn technical(source: &MediaSource) -> Vec<String> {
     let first = |kind: &str| source.media_streams.iter().find(|s| s.kind == kind);
     let mut out = Vec::new();
     if let Some(v) = first("Video") {
@@ -132,11 +238,11 @@ pub fn technical(item: &Item) -> Vec<String> {
     }
     if let Some(a) = first("Audio") {
         out.extend(a.channels.map(|c| match c {
-            1 => "Mono".into(),
-            2 => "Stereo".into(),
+            1 => tr("Mono").into(),
+            2 => tr("Stereo").into(),
             6 => "5.1".into(),
             8 => "7.1".into(),
-            c => format!("{c} channels"),
+            c => trf!("{c} channels", c = c),
         }));
     }
     out
@@ -171,5 +277,22 @@ mod tests {
             ..Default::default()
         };
         assert_eq!((title(&e), &*facts(&e)[0]), ("Harbour", "S2 E1  Pilot"));
+    }
+
+    #[test]
+    fn versions_are_told_apart() {
+        let source = |name: &str, width| {
+            let stream = jellyvision_core::api::MediaStream {
+                kind: "Video".into(),
+                width: Some(width),
+                codec: Some("hevc".into()),
+                ..Default::default()
+            };
+            MediaSource { name: Some(name.into()), media_streams: vec![stream], ..Default::default() }
+        };
+        assert_eq!(version(&source("4K", 3840)), "4K");
+        assert_eq!(version(&source("Director's cut", 1920)), "Director's cut  ·  1080p HEVC");
+        assert_eq!([size(24_500_000_000), size(700_000)], ["24.5 GB", "700 kB"]);
+        assert_eq!([bitrate(32e6), bitrate(192e3)], ["32.0 Mbit/s", "192 kbit/s"]);
     }
 }

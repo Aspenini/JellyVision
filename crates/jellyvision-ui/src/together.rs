@@ -2,6 +2,7 @@
 //! pressed here goes to the group, and comes back as an order for all, this device included.
 
 use crate::icons::*;
+use crate::lang::{tr, trf};
 use crate::parts::{Room, button, round};
 use crate::queue::{Queue, Repeat};
 use crate::state::{Stage, Ui};
@@ -166,7 +167,7 @@ impl Ui {
     pub(crate) fn share(&mut self, items: &[Item], at: usize, start: f64) -> bool {
         let Some(p) = &mut self.party else { return false };
         if items.iter().any(|i| i.kind == ItemKind::TvChannel) {
-            self.say("Live TV can't be watched in a group. Leave the group to watch it.".into());
+            self.say(tr("Live TV can't be watched in a group. Leave the group to watch it.").into());
             return true;
         }
         p.asked = Some(self.clock);
@@ -248,7 +249,7 @@ impl Ui {
             Event::GroupLost => {
                 if self.party.is_some() {
                     self.part();
-                    self.say("The connection broke, and you're out of the group.".into());
+                    self.say(tr("The connection broke, and you're out of the group.").into());
                 }
             }
             Event::Group(news) => self.on_group_news(news),
@@ -261,7 +262,7 @@ impl Ui {
     fn on_group_news(&mut self, news: GroupNews) {
         match news {
             GroupNews::Joined(group) => {
-                self.say(format!("You're in {}", group.name));
+                self.say(trf!("You're in {group}", group = group.name));
                 let ours = std::mem::take(&mut self.founding);
                 self.party = Some(Party::new(group));
                 // What was already playing is what the group was made for.
@@ -276,24 +277,24 @@ impl Ui {
             GroupNews::NotIn => {
                 if self.party.is_some() {
                     self.part();
-                    self.say("You aren't in the group any more.".into());
+                    self.say(tr("You aren't in the group any more.").into());
                 }
             }
             GroupNews::Gone => {
                 self.part();
-                self.say("That group has ended.".into());
+                self.say(tr("That group has ended.").into());
             }
             GroupNews::Denied => {
                 self.part();
-                self.say("The group is watching something your account isn't allowed to see.".into());
+                self.say(tr("The group is watching something your account isn't allowed to see.").into());
             }
             GroupNews::Came(name) | GroupNews::Went(name) if self.party.is_none() => drop(name),
             GroupNews::Came(name) => {
-                self.say(format!("{name} joined the group"));
+                self.say(trf!("{name} joined the group", name = name));
                 self.engine.send(Command::Groups);
             }
             GroupNews::Went(name) => {
-                self.say(format!("{name} left the group"));
+                self.say(trf!("{name} left the group", name = name));
                 self.engine.send(Command::Groups);
             }
             GroupNews::State(state) => {
@@ -324,7 +325,7 @@ impl Ui {
         if new.fresh && p.willing {
             self.play_along(tx);
         } else if new.fresh {
-            let what = format!("{} is watching {}", p.name, crate::format::title(item));
+            let what = trf!("{name} is watching {what}", name = p.name, what = crate::format::title(item));
             self.say(what);
         } else if p.shared {
             self.queue = Some(p.queue());
@@ -397,7 +398,7 @@ impl Ui {
         if let Some(asked) = p.asked {
             if clock - asked > REFUSED {
                 p.asked = None;
-                self.say("The group didn't start that. Not everybody in it may be allowed to see it.".into());
+                self.say(tr("The group didn't start that. Not everybody in it may be allowed to see it.").into());
                 return true;
             }
             tx.wake_after(Duration::from_secs_f64(REFUSED));
@@ -536,7 +537,7 @@ impl Ui {
     fn found_group(&mut self) {
         let name = self.account.as_ref().map(|a| a.user_name.as_str()).unwrap_or_default();
         self.founding = true;
-        self.ask(Ask::New(format!("{name}'s group")));
+        self.ask(Ask::New(trf!("{name}'s group", name = name)));
     }
 }
 
@@ -555,7 +556,7 @@ pub(crate) fn chip(s: &Ui, room: Room) -> Option<El> {
         row()
             .key("together-chip")
             .role("button")
-            .label(format!("In {}, {} there", p.name, p.people.len()))
+            .label(trf!("In {group}, {n} there", group = p.name, n = p.people.len()))
             .pin(None, top, Some(room.gutter), bottom)
             .h(40.0)
             .px(14.0)
@@ -582,7 +583,7 @@ pub(crate) fn dialog(s: &Ui, room: Room, m: &Meeting) -> El {
         Some(p) => (p.name.clone(), inside(s, p, inner)),
         None => {
             let known = match &m.groups {
-                None => line("Looking for groups.".into()),
+                None => line(tr("Looking for groups.").into()),
                 Some(Err(why)) => line(why.clone()),
                 Some(Ok(all)) => col()
                     .max_h((room.h - 360.0).max(120.0))
@@ -590,20 +591,20 @@ pub(crate) fn dialog(s: &Ui, room: Room, m: &Meeting) -> El {
                     .scroll(ScrollSpec { stick_bottom: false })
                     .children(all.iter().map(|g| open(s, g, inner))),
             };
-            let start = button(s, "together-new", Some(&TOGETHER), "Start a group", true)
+            let start = button(s, "together-new", Some(&TOGETHER), tr("Start a group"), true)
                 .on_press(|s: &mut Ui| s.found_group());
-            let about = "In a group, everybody sees the same thing at the same moment. Whatever one of you plays, \
-                         pauses or skips, all do.";
+            let about = tr("In a group, everybody sees the same thing at the same moment. Whatever one of you plays, \
+                         pauses or skips, all do.");
             let known = known.key("together-known");
             let may = !matches!(m.groups, Some(Err(_)));
             let body = col().key("together-outside").gap(16.0).child(line(about.into())).child(known);
-            ("Watch together".to_owned(), body.children(may.then(|| row().key("together-start").child(start))))
+            (tr("Watch together").to_owned(), body.children(may.then(|| row().key("together-start").child(start))))
         }
     };
     let dialog = col()
         .key("together")
         .role("dialog")
-        .label("Watch together")
+        .label(tr("Watch together"))
         .w(w)
         .padding(24.0)
         .gap(16.0)
@@ -621,7 +622,7 @@ pub(crate) fn dialog(s: &Ui, room: Room, m: &Meeting) -> El {
                 .items_center()
                 .child(text(title).font(font::HEADING).color(t.text).max_w(inner - 60.0).truncate())
                 .child(
-                    round(s, "together-close", &CLOSE, "Close", false)
+                    round(s, "together-close", &CLOSE, tr("Close"), false)
                         .size(38.0, 38.0)
                         .on_press(|s: &mut Ui| s.meeting = None),
                 ),
@@ -638,10 +639,10 @@ pub(crate) fn dialog(s: &Ui, room: Room, m: &Meeting) -> El {
 
 fn doing(state: GroupState) -> &'static str {
     match state {
-        GroupState::Idle => "Nothing playing",
-        GroupState::Waiting => "Loading",
-        GroupState::Paused => "Paused",
-        GroupState::Playing => "Playing",
+        GroupState::Idle => tr("Nothing playing"),
+        GroupState::Waiting => tr("Loading"),
+        GroupState::Paused => tr("Paused"),
+        GroupState::Playing => tr("Playing"),
     }
 }
 
@@ -665,7 +666,7 @@ fn open(s: &Ui, g: &Group, w: f32) -> El {
                 .child(text(who).font(font::META).color(t.faint).truncate()),
         )
         .child(
-            button(s, &format!("together-join-{id}"), None, "Join", false)
+            button(s, &format!("together-join-{id}"), None, tr("Join"), false)
                 .on_press(move |s: &mut Ui| s.ask(Ask::Join(id.clone()))),
         )
 }
@@ -675,7 +676,7 @@ fn inside(s: &Ui, p: &Party, w: f32) -> El {
     let t = &s.theme;
     let now = match p.items.get(p.at).filter(|_| p.state != GroupState::Idle) {
         Some(item) => format!("{}: {}", doing(p.state), crate::format::title(item)),
-        None => "Nothing playing yet. Play something, and it plays for everybody.".into(),
+        None => tr("Nothing playing yet. Play something, and it plays for everybody.").into(),
     };
     let people = p.people.iter().map(|name| {
         row()
@@ -689,10 +690,11 @@ fn inside(s: &Ui, p: &Party, w: f32) -> El {
             .child(text(name.clone()).font(font::META).color(t.text).max_w(w - 60.0).truncate())
     });
     let along = p.missed().map(|_| {
-        button(s, "together-along", Some(&PLAY), "Watch along", true)
+        button(s, "together-along", Some(&PLAY), tr("Watch along"), true)
             .on_press(|s: &mut Ui, tx: &mut Tx| s.play_along(tx))
     });
-    let leave = button(s, "together-leave", None, "Leave the group", false).on_press(|s: &mut Ui| s.ask(Ask::Leave));
+    let leave =
+        button(s, "together-leave", None, tr("Leave the group"), false).on_press(|s: &mut Ui| s.ask(Ask::Leave));
     col()
         .key("together-inside")
         .gap(16.0)

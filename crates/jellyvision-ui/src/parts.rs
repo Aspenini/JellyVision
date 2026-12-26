@@ -3,11 +3,134 @@
 use crate::art;
 use crate::format;
 use crate::icons::*;
+use crate::lang::{tr, trf};
 use crate::state::{Page, Ui};
 use crate::theme::{Theme, font};
 use jellyvision_core::{Card, ImageRef, Item, ItemKind};
-use rune::{Cursor, El, Icon, Key, PointerButton, SurfaceFit, Transition, Tx, col, el, icon, row, text};
+use rune::{Cursor, El, Icon, Key, PointerButton, ScrollSpec, SurfaceFit, Transition, Tx, col, el, icon, row, text};
 use std::borrow::Cow;
+
+/// A question or a list above the page. Back in any form closes it.
+pub(crate) fn dialog(
+    s: &Ui,
+    room: Room,
+    (key, title): (&str, &str),
+    wide: f32,
+    close: fn(&mut Ui),
+    body: impl IntoIterator<Item = El>,
+) -> El {
+    let t = &s.theme;
+    let w = (room.w - 40.0).min(wide);
+    let head = row()
+        .w(w - 48.0)
+        .gap(12.0)
+        .justify_between()
+        .items_center()
+        .child(text(title.to_owned()).font(font::HEADING).color(t.text).max_w(w - 98.0).wrap())
+        .child(round(s, &format!("{key}-close"), &CLOSE, tr("Close"), false).size(38.0, 38.0).on_press(close));
+    let panel = col()
+        .key(key.to_owned())
+        .role("dialog")
+        .label(title.to_owned())
+        .w(w)
+        .max_h(room.h - 32.0)
+        .padding(24.0)
+        .gap(16.0)
+        .radius(20.0)
+        .fill(t.raised)
+        .border(1.0, t.line)
+        .shadow(12.0, 40.0, rune::Color::srgb(0).alpha(0.5))
+        .modal(true, close)
+        .directional_focus()
+        .on_button(side_closes)
+        .child(head)
+        .children(body);
+    el().key(format!("{key}-back"))
+        .pin(Some(0.0), Some(0.0), None, None)
+        .size(room.w, room.h)
+        .fill(rune::Color::srgb(0).alpha(0.55))
+        .transition(Transition::opacity())
+        .center()
+        .child(panel)
+}
+
+/// A line with a heading over it, for a page.
+pub(crate) fn section(s: &Ui, title: &str, lines: impl IntoIterator<Item = El>) -> El {
+    col()
+        .key(format!("section-{title}"))
+        .w_full()
+        .gap(8.0)
+        .mt(14.0)
+        .child(text(title.to_owned()).font(font::HEADING).color(s.theme.text).mb(4.0))
+        .children(lines)
+}
+
+/// A setting: what it is on the left, and what it can be on the right, or below in a small window.
+pub(crate) fn line(s: &Ui, room: Room, title: &str, detail: &str, control: El) -> El {
+    let t = &s.theme;
+    let below = room.w < 980.0;
+    let words = col()
+        .gap(3.0)
+        .w(if below { room.content() } else { 330.0 })
+        .child(text(title.to_owned()).font(font::CARD).color(t.text).wrap())
+        .children((!detail.is_empty()).then(|| text(detail.to_owned()).font(font::META).color(t.faint).wrap()));
+    let line = if below { col().gap(12.0) } else { row().gap(32.0).items_center() };
+    // Chips only wrap once they know where to stop.
+    let rest = if below { room.content() } else { room.content() - 362.0 };
+    line.py(15.0).child(words).child(control.max_w(rest))
+}
+
+/// Something typed, to be pressed for typing something else.
+pub(crate) fn value(s: &Ui, key: &str, label: &str, what: &str, faint: bool) -> El {
+    let t = &s.theme;
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(format!("{label}: {what}"))
+        .h(42.0)
+        .min_w(120.0)
+        .max_w(460.0)
+        .px(15.0)
+        .items_center()
+        .radius(12.0)
+        .fill(t.text.alpha(0.07))
+        .border(1.0, t.line)
+        .hover(t.text.alpha(0.08))
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .child(text(what.to_owned()).font(font::BODY).color(if faint { t.faint } else { t.text }).truncate())
+}
+
+/// One of a list to pick from in a dialog.
+pub(crate) fn option(s: &Ui, key: String, name: String) -> El {
+    let t = &s.theme;
+    row()
+        .key(key)
+        .role("button")
+        .label(name.clone())
+        .w_full()
+        .min_h(44.0)
+        .px(14.0)
+        .py(9.0)
+        .items_center()
+        .radius(11.0)
+        .fill(t.text.alpha(0.05))
+        .hover(t.text.alpha(0.1))
+        .focusable(true)
+        .focus_ring(2.5, -2.0, t.accent)
+        .cursor(Cursor::Pointer)
+        .child(text(name).font(font::CARD).color(t.text).wrap())
+}
+
+/// The part of a dialog that may be longer than the window.
+pub(crate) fn dialog_list(key: &str, room: Room, items: impl IntoIterator<Item = El>) -> El {
+    col()
+        .key(key.to_owned())
+        .max_h((room.h - 260.0).max(140.0))
+        .gap(6.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .children(items)
+}
 
 /// The buttons on a mouse's side turn pages, as in a browser.
 pub(crate) fn side_turns(_: &mut Ui, button: PointerButton, tx: &mut Tx) -> bool {
@@ -104,9 +227,11 @@ pub(crate) fn picture(s: &Ui, image: Option<&ImageRef>, w: f32, h: f32, kind: It
     }
 }
 
-/// How high a cover is: those of music and of playlists are square.
+/// How high a cover is: those of music and of playlists are square, and photos have all shapes.
 pub(crate) fn cover_height(kind: ItemKind, w: f32) -> f32 {
-    if kind.is_music() || kind == ItemKind::Playlist { w } else { (w * 1.5).round() }
+    use ItemKind::{AudioBook, Photo, PhotoAlbum, Playlist};
+    let square = kind.is_music() || matches!(kind, Playlist | Photo | PhotoAlbum | AudioBook);
+    if square { w } else { (w * 1.5).round() }
 }
 
 fn kind_icon(kind: ItemKind) -> &'static Icon {
@@ -114,6 +239,8 @@ fn kind_icon(kind: ItemKind) -> &'static Icon {
         ItemKind::Series | ItemKind::Season | ItemKind::Episode => &SERIES,
         ItemKind::Person | ItemKind::MusicArtist => &PERSON,
         ItemKind::MusicAlbum | ItemKind::Audio => &MUSIC,
+        ItemKind::Photo | ItemKind::PhotoAlbum => &PHOTO,
+        ItemKind::Book | ItemKind::AudioBook => &BOOK,
         ItemKind::Playlist => &PLAYLIST,
         ItemKind::TvChannel | ItemKind::Program => &LIVE,
         ItemKind::Movie | ItemKind::Video | ItemKind::MusicVideo => &FILM,
@@ -139,6 +266,7 @@ impl<'a> Tile<'a> {
         let detail = match item.kind {
             ItemKind::Episode => format::episode_number(item).unwrap_or_default(),
             ItemKind::MusicAlbum | ItemKind::Audio => format::artists(item),
+            ItemKind::AudioBook if !format::artists(item).is_empty() => format::artists(item),
             _ => item.production_year.map(|y| y.to_string()).unwrap_or_default(),
         };
         Self::new(item, art::poster_of(item, w * s.density.get()), format::title(item), detail.into())
@@ -153,7 +281,7 @@ impl<'a> Tile<'a> {
 
     /// For a series' own page, where the episode's name is what matters.
     pub fn episode(s: &Ui, item: &'a Item, w: f32) -> Self {
-        let number = item.index_number.map(|n| format!("Episode {n}"));
+        let number = item.index_number.map(|n| trf!("Episode {n}", n = n));
         let length = format::left(item).or(item.runtime_seconds().map(format::runtime));
         let detail = [number, length].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
         Self::new(item, art::wide_of(item, w * s.density.get()), &item.name, detail.into())
@@ -206,13 +334,13 @@ impl<'a> Tile<'a> {
         let white = rune::Color::srgb(0xFFFFFF);
         let mut marks = row().pin(None, Some(8.0), Some(8.0), None).gap(5.0);
         if self.favorite {
-            marks = marks.child(mark(icon(&HEART_FULL, 13.0).color(white)).label("Favourite"));
+            marks = marks.child(mark(icon(&HEART_FULL, 13.0).color(white)).label(tr("Favourite")));
         }
         if self.played {
-            marks = marks.child(mark(icon(&CHECK, 15.0).color(white)).label("Watched"));
+            marks = marks.child(mark(icon(&CHECK, 15.0).color(white)).label(tr("Watched")));
         } else if let Some(n) = self.unplayed.filter(|n| *n > 0) {
-            marks =
-                marks.child(mark(text(n.to_string()).font(font::META).color(white)).label(format!("{n} unwatched")));
+            marks = marks
+                .child(mark(text(n.to_string()).font(font::META).color(white)).label(trf!("{n} unwatched", n = n)));
         }
         art = art.child(marks);
         if self.progress > 0.0 {
@@ -288,7 +416,12 @@ pub(crate) fn arrows(s: &Ui, room: Room, key: &str, count: usize, w: f32) -> Opt
             .child(icon(glyph, 20.0).color(t.soft))
     };
     long.then(|| {
-        row().gap(2.0).child(arrow("shelf-back", &LEFT, "Back", -step)).child(arrow("shelf-on", &RIGHT, "On", step))
+        row().gap(2.0).child(arrow("shelf-back", &LEFT, tr("Back"), -step)).child(arrow(
+            "shelf-on",
+            &RIGHT,
+            tr("On"),
+            step,
+        ))
     })
 }
 
@@ -311,9 +444,9 @@ pub(crate) fn shelf(
         if let Some(page) = page {
             heading = heading
                 .key(format!("more-{key}"))
-                .child(text("See all").font(font::META).color(t.accent))
+                .child(text(tr("See all")).font(font::META).color(t.accent))
                 .role("link")
-                .label(format!("See all of {title}"))
+                .label(trf!("See all of {title}", title = title))
                 .focusable(true)
                 .radius(6.0)
                 .cursor(Cursor::Pointer)
@@ -398,12 +531,25 @@ pub(crate) fn choices<T: Copy + PartialEq + 'static>(
     chosen: T,
     choose: impl Fn(&mut Ui, T, &mut Tx) + Clone + 'static,
 ) -> El {
+    let said: Vec<_> = options.iter().map(|o| (o.0, o.1, tr(o.1))).collect();
+    choices_as_they_are(s, key, label, &said, chosen, choose)
+}
+
+/// The same for names that no language changes: each has one for its key and one to be shown.
+pub(crate) fn choices_as_they_are<T: Copy + PartialEq + 'static>(
+    s: &Ui,
+    key: &str,
+    label: &str,
+    options: &[(T, &str, &str)],
+    chosen: T,
+    choose: impl Fn(&mut Ui, T, &mut Tx) + Clone + 'static,
+) -> El {
     let t = &s.theme;
     row().key(key.to_owned()).role("radiogroup").label(label.to_owned()).gap(6.0).flex_wrap().children(
-        options.iter().map(|&(value, name)| {
+        options.iter().map(|&(value, id, name)| {
             let (on, choose) = (value == chosen, choose.clone());
             row()
-                .key(format!("{key}-{name}"))
+                .key(format!("{key}-{id}"))
                 .role("radio")
                 .checked(on)
                 .label(name.to_owned())
@@ -421,21 +567,43 @@ pub(crate) fn choices<T: Copy + PartialEq + 'static>(
     )
 }
 
+/// A switch.
+pub(crate) fn toggle(s: &Ui, key: &str, label: &str, on: bool) -> El {
+    let t = &s.theme;
+    row()
+        .key(key.to_owned())
+        .role("switch")
+        .checked(on)
+        .label(label.to_owned())
+        .size(46.0, 27.0)
+        .px(3.0)
+        .items_center()
+        .radius(13.5)
+        .fill(if on { t.accent } else { t.text.alpha(0.16) })
+        .hover(t.text.alpha(0.1))
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .child(el().w(if on { 19.0 } else { 0.0 }))
+        .child(el().size(21.0, 21.0).radius(10.5).fill(if on { t.on_accent } else { t.text }))
+}
+
 /// Things that are each on or off by themselves.
 pub(crate) fn toggles(
     s: &Ui,
     key: &str,
     label: &str,
-    options: &[(&'static str, &str)],
+    options: &[(&str, &str)],
     on: &[String],
-    toggle: fn(&mut Ui, &'static str),
+    toggle: impl Fn(&mut Ui, &str) + Clone + 'static,
 ) -> El {
     let t = &s.theme;
     row().key(key.to_owned()).role("group").label(label.to_owned()).gap(6.0).flex_wrap().children(options.iter().map(
         |&(value, name)| {
             let on = on.iter().any(|o| o == value);
+            let (value, toggle) = (value.to_owned(), toggle.clone());
+            let (id, name) = (name, tr(name));
             row()
-                .key(format!("{key}-{name}"))
+                .key(format!("{key}-{id}"))
                 .role("checkbox")
                 .checked(on)
                 .label(name.to_owned())
@@ -448,7 +616,7 @@ pub(crate) fn toggles(
                 .hover(t.text.alpha(0.08))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut Ui| toggle(s, value))
+                .on_press(move |s: &mut Ui| toggle(s, &value))
                 .children(on.then(|| icon(&CHECK, 14.0).color(t.bg)))
                 .child(text(name.to_owned()).font(font::META).color(if on { t.bg } else { t.text }))
         },

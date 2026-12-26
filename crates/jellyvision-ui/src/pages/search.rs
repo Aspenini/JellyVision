@@ -1,6 +1,7 @@
 use super::scroller;
 use crate::acts::acts;
 use crate::icons::*;
+use crate::lang::{later, tr, trf};
 use crate::parts::{CAPTION, Room, Tile, cover_height, empty, shelf};
 use crate::state::{Page, Results, Ui};
 use crate::typing::{Field, opener, ways_out};
@@ -8,16 +9,18 @@ use jellyvision_core::{Item, ItemKind};
 use rune::{Align, El, TextStyle, Tx, col, el, icon, row, text_input};
 
 /// Results in the order they are shown, each with its heading.
-const GROUPS: [(&str, &[ItemKind]); 9] = [
-    ("Films", &[ItemKind::Movie, ItemKind::Video, ItemKind::MusicVideo]),
-    ("Series", &[ItemKind::Series]),
-    ("Episodes", &[ItemKind::Episode]),
-    ("Artists", &[ItemKind::MusicArtist]),
-    ("Albums", &[ItemKind::MusicAlbum]),
-    ("Songs", &[ItemKind::Audio]),
-    ("Collections", &[ItemKind::BoxSet]),
-    ("Playlists", &[ItemKind::Playlist]),
-    ("People", &[ItemKind::Person]),
+const GROUPS: [(&str, &[ItemKind]); 11] = [
+    (later("Films"), &[ItemKind::Movie, ItemKind::Video, ItemKind::MusicVideo]),
+    (later("Series"), &[ItemKind::Series]),
+    (later("Episodes"), &[ItemKind::Episode]),
+    (later("Artists"), &[ItemKind::MusicArtist]),
+    (later("Albums"), &[ItemKind::MusicAlbum]),
+    (later("Songs"), &[ItemKind::Audio]),
+    (later("Books"), &[ItemKind::Book, ItemKind::AudioBook]),
+    (later("Photos"), &[ItemKind::Photo, ItemKind::PhotoAlbum]),
+    (later("Collections"), &[ItemKind::BoxSet]),
+    (later("Playlists"), &[ItemKind::Playlist]),
+    (later("People"), &[ItemKind::Person]),
 ];
 
 fn group(s: &Ui, n: usize) -> impl Iterator<Item = &Item> {
@@ -40,13 +43,13 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
         .child(
             ways_out(text_input(&s.query, style), Field::Search)
                 .key("search-field")
-                .label("Search")
+                .label(tr("Search"))
                 .single_line()
                 .h(60.0)
                 .grow(1.0)
                 .align_y(Align::Center)
                 .color(t.text)
-                .placeholder("Films, series, music, people", t.faint)
+                .placeholder(tr("Films, series, music, books"), t.faint)
                 .on_edit(|s: &mut Ui| &mut s.query)
                 .on_input_change(|s: &mut Ui, _| s.search_changed()),
         )
@@ -57,18 +60,18 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
     let Some(Results { query, items, searching }) = &s.results else {
         return page.child(below(empty(
             s,
-            "Find something to watch",
-            "Without the server, search still finds what is stored on this computer.",
+            tr("Find something to watch"),
+            tr("Without the server, search still finds what is stored on this computer."),
         )));
     };
     if items.is_empty() && *searching {
-        return page.child(below(empty(s, &format!("Looking for “{query}”"), "Asking the server.")));
+        return page.child(below(empty(s, &trf!("Looking for “{query}”", query = query), tr("Asking the server."))));
     }
     if items.is_empty() {
         return page.child(below(empty(
             s,
-            &format!("Nothing matches “{query}”"),
-            "Try fewer letters, or part of another word from the title.",
+            &trf!("Nothing matches “{query}”", query = query),
+            tr("Try fewer letters, or part of another word from the title."),
         )));
     }
     for (n, (title, kinds)) in GROUPS.iter().enumerate() {
@@ -91,12 +94,12 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
                 move |s, i| format!("result:{}", group(s, n).nth(i).map(|x| x.id.as_str()).unwrap_or_default()).into(),
                 move |s, i| {
                     let Some(item) = group(s, n).nth(i) else { return el() };
-                    let id = item.id.clone();
+                    let open = item.clone();
                     let tile = if wide { Tile::wide(s, item, w) } else { Tile::poster(s, item, w) };
                     let song = (item.kind == ItemKind::Audio).then(|| item.clone());
                     acts(tile.build(s, w, h), item).on_press(move |s: &mut Ui, tx: &mut Tx| match &song {
                         Some(song) => s.play(song, true, tx),
-                        None => s.open(Page::Detail(id.clone()), tx),
+                        None => s.enter(&open, tx),
                     })
                 },
             )

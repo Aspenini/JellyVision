@@ -1,4 +1,5 @@
 use super::settings::field;
+use crate::lang::{tr, trf};
 use crate::parts::{Room, button};
 use crate::state::Ui;
 use crate::theme::font;
@@ -23,11 +24,12 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
 
     if let Some(server) = &form.server {
         card = card
-            .child(text(format!("Sign in to {server}")).font(font::BODY).color(t.soft).max_w(w).wrap())
+            .child(text(trf!("Sign in to {server}", server = server)).font(font::BODY).color(t.soft).max_w(w).wrap())
+            .children(crate::who::users(s, w))
             .child(field(
                 s,
                 "sign-in-name",
-                "Name",
+                tr("Name"),
                 "",
                 &form.name,
                 |s| &mut s.sign_in.name,
@@ -39,10 +41,10 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
                 row()
                     .gap(10.0)
                     .child(
-                        button(s, "sign-in", None, if form.busy { "Signing in" } else { "Sign in" }, true)
+                        button(s, "sign-in", None, if form.busy { tr("Signing in") } else { tr("Sign in") }, true)
                             .on_press(Ui::submit_password),
                     )
-                    .child(button(s, "other-server", None, "Other server", false).on_press(Ui::other_server)),
+                    .child(button(s, "other-server", None, tr("Other server"), false).on_press(Ui::other_server)),
             );
         if let Some(code) = &form.code {
             card = card.child(
@@ -51,9 +53,9 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
                     .pt(22.0)
                     .gap(6.0)
                     .child(el().h(1.0).w_full().fill(t.line).mb(16.0))
-                    .child(text("Or skip the password").font(font::CARD).color(t.text))
+                    .child(text(tr("Or skip the password")).font(font::CARD).color(t.text))
                     .child(
-                        text("In a Jellyfin app where you're signed in, open Quick Connect and enter this code.")
+                        text(tr("In a Jellyfin app where you're signed in, open Quick Connect and enter this code."))
                             .font(font::BODY)
                             .color(t.soft)
                             .max_w(w)
@@ -64,11 +66,13 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
         }
     } else {
         card = card
-            .child(text("Enter the address of your Jellyfin server.").font(font::BODY).color(t.soft).max_w(w).wrap())
+            .child(
+                text(tr("Enter the address of your Jellyfin server.")).font(font::BODY).color(t.soft).max_w(w).wrap(),
+            )
             .child(field(
                 s,
                 "sign-in-address",
-                "Server address",
+                tr("Server address"),
                 "jellyfin.example.com",
                 &form.address,
                 |s| &mut s.sign_in.address,
@@ -76,10 +80,16 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
             ))
             .children(error)
             .child(
-                row().child(
-                    button(s, "connect", None, if form.busy { "Connecting" } else { "Connect" }, true)
-                        .on_press(Ui::connect),
-                ),
+                row()
+                    .child(
+                        button(s, "connect", None, if form.busy { tr("Connecting") } else { tr("Connect") }, true)
+                            .on_press(Ui::connect),
+                    )
+                    .gap(10.0)
+                    .children((!s.config.accounts.is_empty()).then(|| {
+                        button(s, "to-accounts", None, tr("Accounts on this computer"), false)
+                            .on_press(Ui::show_accounts)
+                    })),
             );
     }
     el().key("sign-in-page")
@@ -99,7 +109,7 @@ fn password(s: &Ui) -> El {
     let t = &s.theme;
     let input = ways_out(rune::text_input(&s.sign_in.password, rune::TextStyle::new(16.0, 460.0)), Field::Password)
         .key("sign-in-password")
-        .label("Password")
+        .label(tr("Password"))
         .secure()
         .single_line()
         .grow(1.0)
@@ -113,7 +123,7 @@ fn password(s: &Ui) -> El {
         .color(t.text)
         .on_edit(|s: &mut Ui| &mut s.sign_in.password)
         .on_submit(|s: &mut Ui, _: &mut Tx| s.submit_password());
-    col().gap(7.0).child(text("Password").font(font::META).color(t.soft)).child(
+    col().gap(7.0).child(text(tr("Password")).font(font::META).color(t.soft)).child(
         row().w_full().gap(8.0).items_center().child(input).child(opener(s, "sign-in-password", Field::Password)),
     )
 }

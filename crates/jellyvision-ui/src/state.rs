@@ -1,9 +1,13 @@
 use crate::acts::Acting;
 use crate::art::{self, Art};
 use crate::desk::Cover;
+use crate::lang::{tr, trf};
+use crate::leaf::Leafing;
+use crate::manage::{Office, Thing};
 use crate::pages::add_to::Adding;
 use crate::pages::live::LiveTv;
 use crate::queue::Queue;
+use crate::read::Reading;
 use crate::remote::Casting;
 use crate::theme::{Theme, theme};
 use crate::together::{Meeting, Party};
@@ -12,9 +16,9 @@ use crate::video::Video;
 use crate::watch::Watching;
 use jellyvision_core::{
     Account, Card, Command, Config, Detail, Engine, Event, Facets, Gather, HomeRow, ImageRef, Item, ItemKind, Network,
-    Password, SignInError, View, api::UserData,
+    Password, Picture, SignInError, View, api::User, api::UserData,
 };
-use jellyvision_player::{Device, Preferences};
+use jellyvision_player::{Device, Fit, Preferences};
 use rune::{Key, KeyEvent, Live, TextEdit, Tx, Waker};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -33,6 +37,10 @@ pub enum Page {
     Search,
     Live,
     Settings,
+    /// The dashboard.
+    Office,
+    /// Something in the dashboard.
+    Of(Thing),
 }
 
 impl Page {
@@ -44,6 +52,8 @@ impl Page {
             Self::Search => "page-search".into(),
             Self::Live => "page-live".into(),
             Self::Settings => "page-settings".into(),
+            Self::Office => "page-office".into(),
+            Self::Of(thing) => format!("page-of-{}", thing.key()),
         }
     }
 }
@@ -63,6 +73,10 @@ pub(crate) struct SignIn {
     pub password: TextEdit,
     pub busy: bool,
     pub error: Option<String>,
+    /// Somebody who isn't on the list of accounts, or no longer signed in, is signing in.
+    pub new: bool,
+    /// Who the server says there is.
+    pub users: Vec<User>,
     /// The server's name once it was found.
     pub server: Option<String>,
     pub code: Option<String>,
@@ -75,6 +89,8 @@ pub(crate) struct Shelf {
     pub facets: Arc<Facets>,
     pub syncing: bool,
     pub version: u64,
+    /// Where each letter begins, when sorted by name.
+    pub letters: Vec<(char, usize)>,
 }
 
 pub(crate) struct Results {
@@ -103,11 +119,15 @@ pub struct Ui {
     /// Never empty; the last one is showing. With each, what had focus when it was left.
     pages: Vec<(Page, Option<String>)>,
     /// Pages left by going back, the last one first in line to return to.
-    ahead: Vec<(Page, Option<String>)>,
+    pub(crate) ahead: Vec<(Page, Option<String>)>,
     pub(crate) scrolls: Rc<RefCell<HashMap<String, f32>>>,
     pub(crate) network: Network,
     pub(crate) libraries: Arc<[Item]>,
+    /// Every row there is, and those that are shown, in their order.
+    pub(crate) rows: Vec<HomeRow>,
     pub(crate) home: Option<Vec<HomeRow>>,
+    /// The dialog for the order of the home page is open.
+    pub(crate) arranging: bool,
     pub(crate) spotlight: Spotlight,
     pub(crate) shelf: Option<Shelf>,
     /// How each library was last arranged.
@@ -117,9 +137,22 @@ pub struct Ui {
     pub(crate) detail: Option<Detail>,
     pub(crate) detail_failed: Option<String>,
     pub(crate) season: Option<String>,
+    /// Which version of a title was picked, by the title's id.
+    pub(crate) versions: HashMap<String, String>,
+    /// The player shows how it plays.
+    pub(crate) inspecting: bool,
     pub(crate) live: LiveTv,
+    pub(crate) office: Office,
     pub(crate) query: TextEdit,
     pub(crate) results: Option<Results>,
+    /// Photos or pages that are looked at one by one, over the page.
+    pub(crate) leafing: Option<Leafing>,
+    /// A book that is being read.
+    pub(crate) reading: Option<Reading>,
+    /// One on its way, and how much of it is here.
+    pub(crate) opening: Option<(Item, f32)>,
+    /// Which one couldn't be opened, and why.
+    pub(crate) unread: Option<(String, String)>,
     pub(crate) watching: Option<Watching>,
     /// Several things to play. Without one, an episode is still followed by the next.
     pub(crate) queue: Option<Queue>,
@@ -142,6 +175,10 @@ pub struct Ui {
     /// The open "Add to a playlist" dialog.
     pub(crate) adding: Option<Adding>,
     pub(crate) casting: Option<Casting>,
+    /// The list of accounts is open.
+    pub(crate) switching: bool,
+    /// The sign-in page that is about to come is for one more account.
+    pub(crate) adding_account: bool,
     /// The open menu of a title.
     pub(crate) acting: Option<Acting>,
     /// The keyboard on screen, for a controller.
@@ -160,6 +197,8 @@ pub struct Ui {
     pub(crate) clock: f64,
     /// Counts views, to tell which pictures are in use.
     pub(crate) frame: Cell<u64>,
+    /// The window's measurements, noted by the view.
+    pub(crate) room: Cell<crate::parts::Room>,
     /// Real pixels per point, noted by the view.
     pub(crate) density: Cell<f32>,
     /// Whether the window has the keyboard, noted by the view.
@@ -169,6 +208,7 @@ pub struct Ui {
 impl Ui {
     pub fn new(engine: Engine, config: Config, video: Video, waker: Waker) -> Self {
         video.prefer(preferences(&config));
+        crate::lang::speak(&config.language);
         Self {
             theme: theme(config.theme),
             art: Art::new(waker),
@@ -183,7 +223,9 @@ impl Ui {
             scrolls: Rc::default(),
             network: Network::Online,
             libraries: Arc::new([]),
+            rows: Vec::new(),
             home: None,
+            arranging: false,
             spotlight: Spotlight::default(),
             shelf: None,
             views: HashMap::new(),
@@ -191,9 +233,15 @@ impl Ui {
             detail: None,
             detail_failed: None,
             season: None,
+            versions: HashMap::new(),
+            inspecting: false,
             live: LiveTv::default(),
             query: TextEdit::default(),
             results: None,
+            leafing: None,
+            reading: None,
+            opening: None,
+            unread: None,
             watching: None,
             queue: None,
             listening: false,
@@ -206,9 +254,12 @@ impl Ui {
             devices: Arc::new([]),
             adding: None,
             casting: None,
+            switching: false,
+            adding_account: false,
             acting: None,
             typing: None,
             helping: false,
+            office: Office::default(),
             meeting: None,
             met: None,
             party: None,
@@ -217,6 +268,7 @@ impl Ui {
             scenery: Live::new(1.0),
             clock: 0.0,
             frame: Cell::new(0),
+            room: Cell::new(crate::parts::Room::new((1280.0, 800.0))),
             density: Cell::new(1.0),
             in_front: Cell::new(true),
         }
@@ -234,7 +286,10 @@ impl Ui {
         changed |= self.follow_spotlight(tx);
         changed |= self.follow_playback(tx);
         self.fit_screen();
+        changed |= self.follow_leaf(tx);
+        changed |= self.follow_reading(tx);
         changed |= self.follow_live(tx);
+        self.follow_office(tx);
         self.follow_casting(tx);
         changed |= self.follow_group(tx);
         changed |= self.follow_system_controls(tx);
@@ -259,63 +314,65 @@ impl Ui {
 
     fn on_event(&mut self, event: Event, tx: &mut Tx) -> bool {
         match event {
-            Event::ServerFound { name, quick_connect } => {
+            Event::ServerFound { name, quick_connect, users } => {
+                self.art.retry_missing();
                 self.sign_in.busy = false;
+                self.sign_in.users = users;
                 self.sign_in.server = Some(name);
                 self.sign_in.code = quick_connect;
-                tx.focus_when_shown("sign-in-name", false);
+                let known = !self.sign_in.name.text.is_empty();
+                tx.focus_when_shown(if known { "sign-in-password" } else { "sign-in-name" }, false);
             }
             Event::SignInFailed(e) => {
                 self.sign_in.busy = false;
                 self.sign_in.error = Some(match e {
-                    SignInError::BadAddress => "That address doesn't lead to a Jellyfin server.".into(),
+                    SignInError::BadAddress => tr("That address doesn't lead to a Jellyfin server.").into(),
                     SignInError::Unreachable => {
-                        "Nothing answers there. Check the address and that the server is running.".into()
+                        tr("Nothing answers there. Check the address and that the server is running.").into()
                     }
-                    SignInError::WrongPassword => "That name and password don't match.".into(),
-                    SignInError::NotSaved(why) => format!("Your sign-in couldn't be stored safely: {why}"),
-                    SignInError::Other(why) => why,
+                    SignInError::WrongPassword => tr("That name and password don't match.").into(),
+                    SignInError::NotSaved(why) => trf!("Your sign-in couldn't be stored safely: {why}", why = why),
+                    SignInError::Other(e) => crate::trouble::reason(&e),
                 });
             }
+            Event::Accounts(all) => self.config.accounts = all,
             Event::SignedIn(account) => {
+                self.forget_session(tx);
+                self.art.retry_missing();
                 self.sign_in = SignIn::default();
                 self.config.account = Some(account.clone());
                 self.account = Some(account);
                 self.stage = Stage::Browsing;
-                self.pages = vec![(Page::Home, None)];
-                self.ahead.clear();
-                self.typing = None;
                 self.engine.send(Command::Home);
                 tx.focus_when_shown("play", false);
             }
-            Event::SignedOut { expired } => {
-                self.party = None;
-                self.stop_watching(tx);
-                let address = self.config.account.take().map(|a| a.server).unwrap_or_default();
-                self.sign_in = SignIn { address: TextEdit::new(address), ..SignIn::default() };
-                if expired {
-                    self.sign_in.error = Some("You were signed out. Sign in again to carry on.".into());
-                }
+            Event::SignedOut { expired, who } => {
+                self.forget_session(tx);
+                self.config.account = None;
                 self.stage = Stage::SignIn;
                 self.account = None;
-                self.libraries = Arc::new([]);
-                self.home = None;
-                self.spotlight = Spotlight::default();
-                self.shelf = None;
-                self.views.clear();
-                self.live = LiveTv::default();
-                self.adding = None;
-                self.casting = None;
-                self.acting = None;
-                self.typing = None;
-                self.meeting = None;
-                self.detail = None;
-                self.results = None;
-                self.scrolls.borrow_mut().clear();
-                tx.focus_when_shown("sign-in-address", false);
+                let who = who.unwrap_or_else(|| Account { user_name: String::new(), ..Account::default() });
+                self.sign_in = SignIn { address: TextEdit::new(who.server), ..SignIn::default() };
+                if expired {
+                    // It is known who it was; only the password is missing.
+                    self.sign_in.new = true;
+                    self.sign_in.name = TextEdit::new(who.user_name);
+                    self.sign_in.error = Some(tr("You were signed out. Sign in again to carry on.").into());
+                }
+                self.sign_in.new |= std::mem::take(&mut self.adding_account);
+                if self.picking_account() {
+                    tx.focus_when_shown("account-0", tx.focus_visible());
+                } else {
+                    tx.focus_when_shown("sign-in-address", false);
+                }
             }
             Event::Libraries(libraries) => self.libraries = libraries,
+            Event::Administers(yes) => self.administers(yes, tx),
+            Event::Looked(topic, seen) => self.looked(topic, seen),
+            Event::Done(deed, done) => self.acted(&deed, done, tx),
             Event::Home(rows) => {
+                self.rows = rows;
+                let rows = self.arranged();
                 // The same title again, for what was watched of it meanwhile; else the first one.
                 let shown = self.spotlight.shown.as_ref().map(|s| s.id.as_str());
                 let same = rows.iter().flat_map(|r| r.items.iter()).find(|i| Some(i.id.as_str()) == shown);
@@ -328,9 +385,15 @@ impl Ui {
             Event::Library { id, view, .. } if self.views.get(&id).is_some_and(|v| *v != view) => return false,
             Event::Library { id, view, cards, facets, syncing } => {
                 let version = self.shelf.as_ref().map_or(0, |s| s.version + 1);
-                self.shelf = Some(Shelf { id, view, cards, facets, syncing, version });
+                let letters = crate::pages::letters(&view, &cards);
+                self.shelf = Some(Shelf { id, view, cards, facets, syncing, version, letters });
             }
             Event::Detail(detail) => {
+                // A photo that is open wants to be known better, whatever page it lies over.
+                if let Some(l) = self.leafing.as_mut().filter(|l| l.item().id == detail.item.id) {
+                    l.know(detail.item);
+                    return true;
+                }
                 // A late answer for a page that was left again.
                 if *self.page() != Page::Detail(detail.item.id.clone()) {
                     return false;
@@ -380,11 +443,14 @@ impl Ui {
                 let asked = self.gathering.take_if(|g| g.0 == what);
                 let Some((_, shuffle)) = asked else { return false };
                 if items.is_empty() {
-                    self.say("There are no songs to play.".into());
+                    self.say(tr("There are no songs to play.").into());
                 } else {
                     self.play_all(items, 0, shuffle, tx);
                 }
             }
+            Event::BookComing(id, part) => return self.book_coming(&id, part),
+            Event::Book { id, answer } => return self.book_arrived(&id, answer, tx),
+            Event::Leaf { id, leaf, answer } => return self.leaf_arrived(&id, leaf, answer),
             Event::Lyrics { song, lines } => {
                 let Some(w) = self.watching.as_mut().filter(|w| w.id == song) else { return false };
                 let seconds = jellyvision_core::api::ticks_to_seconds;
@@ -415,13 +481,13 @@ impl Ui {
             | Event::Recorded(_)
             | Event::LiveFailed(_)) => self.on_live(event),
             Event::Playlists(all) => self.playlists_known(all),
-            Event::AddedTo(name) => self.say(format!("Added to {name}")),
+            Event::AddedTo(name) => self.say(trf!("Added to {name}", name = name)),
             Event::PlaylistItems { id, items } => match &mut self.detail {
                 Some(d) if d.item.id == id => d.titles = Some(items),
                 _ => return false,
             },
             Event::Playable(playback) => return self.on_playable(playback),
-            Event::PlayFailed(why) => self.on_play_failed(why),
+            Event::PlayFailed(what) => self.on_play_failed(crate::trouble::words(&what)),
             Event::Network(now) => {
                 if now == Network::Online {
                     self.art.retry_missing();
@@ -431,9 +497,40 @@ impl Ui {
                 }
                 self.network = now;
             }
-            Event::Error(why) => self.say(why),
+            Event::Error(what) => self.say(crate::trouble::words(&what)),
         }
         true
+    }
+
+    /// Leaves nothing of what belonged to the last account.
+    pub(crate) fn forget_session(&mut self, tx: &mut Tx) {
+        self.party = None;
+        self.stop_watching(tx);
+        self.remember_page();
+        self.remember_line();
+        (self.leafing, self.reading, self.opening, self.unread) = (None, None, None, None);
+        self.pages = vec![(Page::Home, None)];
+        self.ahead.clear();
+        self.libraries = Arc::new([]);
+        self.rows.clear();
+        self.home = None;
+        self.arranging = false;
+        self.spotlight = Spotlight::default();
+        self.shelf = None;
+        self.views.clear();
+        self.versions.clear();
+        self.live = LiveTv::default();
+        self.office = Office::default();
+        self.adding = None;
+        self.casting = None;
+        self.switching = false;
+        self.acting = None;
+        self.typing = None;
+        self.meeting = None;
+        self.detail = None;
+        self.results = None;
+        self.query = TextEdit::default();
+        self.scrolls.borrow_mut().clear();
     }
 
     fn update_marks(&mut self, id: &str, data: &UserData) {
@@ -442,7 +539,7 @@ impl Ui {
                 item.user_data = data.clone();
             }
         };
-        for row in self.home.iter_mut().flatten() {
+        for row in self.home.iter_mut().flatten().chain(&mut self.rows) {
             if row.items.iter().any(|i| i.id == id) {
                 let mut items = row.items.to_vec();
                 items.iter_mut().for_each(set);
@@ -464,6 +561,9 @@ impl Ui {
         if let Some(r) = &mut self.results {
             r.items.iter_mut().for_each(set);
         }
+        if let Some(l) = &mut self.leafing {
+            l.mark(id, data);
+        }
     }
 
     pub(crate) fn say(&mut self, what: String) {
@@ -480,7 +580,7 @@ impl Ui {
         self.pages.len() > 1
     }
 
-    pub(crate) fn open(&mut self, page: Page, tx: &mut Tx) {
+    pub fn open(&mut self, page: Page, tx: &mut Tx) {
         if *self.page() == page {
             return;
         }
@@ -561,6 +661,11 @@ impl Ui {
 
     /// Asks for what the page shows. Cached data comes back within a frame or two.
     pub(crate) fn load_page(&mut self) {
+        // Whoever left the page no longer waits for the book on it.
+        let here = |id: &str| *self.page() == Page::Detail(id.to_owned());
+        if self.opening.as_ref().is_some_and(|o| !here(&o.0.id)) {
+            self.opening = None;
+        }
         let command = match self.page().clone() {
             Page::Home => Command::Home,
             Page::Library(id) => {
@@ -573,6 +678,7 @@ impl Ui {
             }
             Page::Live => return self.load_live(),
             Page::Settings => return self.video.start(),
+            Page::Office | Page::Of(_) => return self.load_office(),
             Page::Search => return,
         };
         self.engine.send(command);
@@ -588,6 +694,10 @@ impl Ui {
         self.views.insert(id.clone(), view.clone());
         tx.scroll_to_instant(self.page().key(), 0.0, 0.0);
         self.engine.send(Command::Library { id, view });
+    }
+
+    fn shelf_open(&self) -> bool {
+        matches!(self.page(), Page::Library(id) if self.shelf.as_ref().is_some_and(|s| s.id == *id))
     }
 
     /// Plays songs the page doesn't have, once the server has named them.
@@ -659,7 +769,7 @@ impl Ui {
     pub(crate) fn other_server(&mut self, tx: &mut Tx) {
         self.engine.send(Command::CancelSignIn);
         let address = std::mem::take(&mut self.sign_in.address);
-        self.sign_in = SignIn { address, ..SignIn::default() };
+        self.sign_in = SignIn { address, new: true, ..SignIn::default() };
         tx.focus_when_shown("sign-in-address", false);
     }
 
@@ -675,6 +785,7 @@ impl Ui {
     pub(crate) fn configure(&mut self, change: impl FnOnce(&mut Config)) {
         change(&mut self.config);
         self.theme = theme(self.config.theme);
+        crate::lang::speak(&self.config.language);
         self.video.prefer(preferences(&self.config));
         self.engine.send(Command::SaveConfig(Box::new(self.config.clone())));
     }
@@ -682,6 +793,8 @@ impl Ui {
     /// Before the window goes: tell the server where playback stopped. Receiving waits for that.
     pub(crate) fn leave(&mut self) -> std::sync::mpsc::Receiver<()> {
         self.report_stop();
+        self.remember_page();
+        self.remember_line();
         self.video.stop();
         self.engine.flush()
     }
@@ -695,8 +808,12 @@ impl Ui {
             || self.acting.is_some()
             || self.adding.is_some()
             || self.casting.is_some()
+            || self.switching
+            || self.arranging
             || self.meeting.is_some()
+            || self.reading.as_ref().is_some_and(|r| r.contents)
             || self.live.showing.is_some()
+            || self.office.has_dialog()
     }
 
     fn on_dialog_key(&mut self, key: &Key, tx: &mut Tx) -> bool {
@@ -726,6 +843,14 @@ impl Ui {
         if self.player_in_front() {
             return self.on_player_key(event, tx);
         }
+        if !matches!(event.key, Key::Media(_)) {
+            if self.leafing.is_some() {
+                return self.on_leaf_key(event, tx);
+            }
+            if self.reading.is_some() {
+                return self.on_book_key(event, tx);
+            }
+        }
         let browsing = self.stage == Stage::Browsing;
         match &event.key {
             Key::Left if event.mods.alt => browsing && self.back(tx),
@@ -734,7 +859,7 @@ impl Ui {
             Key::Function(5) if browsing => {
                 self.engine.send(Command::Refresh);
                 self.load_page();
-                self.say("Asking the server for what is new.".into());
+                self.say(tr("Asking the server for what is new.").into());
                 true
             }
             Key::Command(',') if browsing => {
@@ -757,6 +882,9 @@ impl Ui {
                 self.go(Page::Search, tx);
                 true
             }
+            Key::Text(t) if browsing && !tx.text_focused() && self.shelf_open() => {
+                t.chars().next().is_some_and(|c| self.go_to_letter(c, true, tx))
+            }
             Key::Command('f') if self.stage == Stage::Browsing => {
                 self.go(Page::Search, tx);
                 true
@@ -768,6 +896,13 @@ impl Ui {
 
 fn preferences(c: &Config) -> Preferences {
     Preferences {
+        fit: match c.picture {
+            Picture::Whole => Fit::Whole,
+            Picture::Fill => Fit::Fill,
+            Picture::Stretch => Fit::Stretch,
+            Picture::Wide => Fit::Shape(16, 9),
+            Picture::Old => Fit::Shape(4, 3),
+        },
         device: c.audio_device.clone(),
         passthrough: c.passthrough.clone(),
         exclusive: c.exclusive_audio,

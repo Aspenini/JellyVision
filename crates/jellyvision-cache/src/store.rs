@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 /// Bump when a table changes shape. The store is only a cache, so an old one is rebuilt rather
 /// than migrated.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE items (
@@ -58,6 +58,8 @@ pub struct Card {
     pub played: bool,
     pub unplayed: Option<i32>,
     pub progress: f32,
+    /// What it is sorted under, which isn't always what its name starts with.
+    pub letter: Option<char>,
     /// Only songs and albums have one.
     pub music: Option<Box<Music>>,
 }
@@ -93,22 +95,33 @@ pub enum Filter {
     Favorites,
 }
 
-/// A music library has three things to look through; every other only its titles.
+/// What to look through. Most libraries only have titles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Part {
     #[default]
     Titles,
     Artists,
     Songs,
+    Photos,
+    Videos,
+    /// Of photos.
+    Albums,
+    Books,
+    AudioBooks,
 }
 
 impl Part {
     fn kinds(self) -> &'static str {
         match self {
             // Episodes and seasons live in the same table but belong to their series' page.
-            Self::Titles => "kind NOT IN ('Season', 'Episode', 'Audio')",
+            Self::Titles => "kind NOT IN ('Season', 'Episode', 'Audio', 'PhotoAlbum')",
             Self::Artists => "kind = 'MusicArtist'",
             Self::Songs => "kind = 'Audio'",
+            Self::Photos => "kind = 'Photo'",
+            Self::Videos => "kind = 'Video'",
+            Self::Albums => "kind = 'PhotoAlbum'",
+            Self::Books => "kind = 'Book'",
+            Self::AudioBooks => "kind = 'AudioBook'",
         }
     }
 }
@@ -130,6 +143,7 @@ pub struct View {
     /// Its first year.
     pub decade: Option<i32>,
     pub age_rating: Option<String>,
+    pub studio: Option<String>,
 }
 
 /// What there is in a library to narrow it down by.
@@ -138,6 +152,8 @@ pub struct Facets {
     pub genres: Vec<String>,
     pub decades: Vec<i32>,
     pub age_ratings: Vec<String>,
+    /// Those with the most titles. There can be thousands.
+    pub studios: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -247,6 +263,7 @@ impl Store {
                      played = excluded.played, json = excluded.json
                  RETURNING rowid",
             )?;
+            let mut place = tx.prepare_cached("SELECT value FROM marks WHERE item = ?1 AND mark = 'position'")?;
             let mut unindex = tx.prepare_cached("DELETE FROM items_fts WHERE rowid = ?1")?;
             let mut index = tx.prepare_cached(
                 "INSERT INTO items_fts (rowid, name, series, genres, overview) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -258,7 +275,14 @@ impl Store {
                     Some((row, json)) => Some((row, serde_json::from_str::<Item>(&json)?)),
                     None => None,
                 };
-                let mut merged = keep_details(item, before.as_ref().map(|(_, i)| i));
+                // First, for what else is known about that place to be kept with it.
+                let queued: Option<i64> = place.query_row([&item.id], |r| r.get(0)).optional()?;
+                let known = queued.map(|ticks| {
+                    let mut item = item.clone();
+                    item.user_data.playback_position_ticks = ticks;
+                    item
+                });
+                let mut merged = keep_details(known.as_ref().unwrap_or(item), before.as_ref().map(|(_, i)| i));
                 for (_, mark, on) in marks.iter().filter(|m| m.0 == item.id) {
                     match mark {
                         PendingMark::Favorite => merged.user_data.is_favorite = *on,
@@ -339,17 +363,24 @@ impl Store {
             Filter::Started => "AND played = 0 AND json_extract(json, '$.UserData.PlaybackPositionTicks') > 0",
             Filter::Favorites => "AND favorite = 1",
         };
+        // Photos are many to a year.
+        let then = match view.sort {
+            Sort::Year => format!("json_extract(json, '$.PremiereDate') {direction},"),
+            _ => String::new(),
+        };
         // Those that don't say go last, whichever way it is sorted.
         let sql = format!(
             "SELECT {CARD} FROM items WHERE library = ?1 AND {kinds} {only}
              AND (?2 IS NULL OR EXISTS (SELECT 1 FROM json_each(items.json, '$.Genres') WHERE value = ?2))
              AND (?3 IS NULL OR year BETWEEN ?3 AND ?3 + 9)
              AND (?4 IS NULL OR json_extract(json, '$.OfficialRating') = ?4)
-             ORDER BY {key} IS NULL, {key} {direction}, sort_name"
+             AND (?5 IS NULL OR EXISTS (SELECT 1 FROM json_each(items.json, '$.Studios')
+                  WHERE value ->> '$.Name' = ?5))
+             ORDER BY {key} IS NULL, {key} {direction}, {then} sort_name"
         );
         let db = self.reader();
         let mut query = db.prepare_cached(&sql)?;
-        let cards = query.query_map(params![library, view.genre, view.decade, view.age_rating], card)?;
+        let cards = query.query_map(params![library, view.genre, view.decade, view.age_rating, view.studio], card)?;
         Ok(cards.collect::<Result<_, _>>()?)
     }
 
@@ -366,7 +397,13 @@ impl Store {
             "SELECT DISTINCT genre.value AS x FROM items, json_each(items.json, '$.Genres') AS genre
              WHERE {titles} ORDER BY x"
         );
+        let studios = format!(
+            "SELECT x FROM (SELECT studio.value ->> '$.Name' AS x, count(*) AS n
+                 FROM items, json_each(items.json, '$.Studios') AS studio
+                 WHERE {titles} GROUP BY x ORDER BY n DESC, x LIMIT 60) WHERE x IS NOT NULL ORDER BY x"
+        );
         Ok(Facets {
+            studios: all(&db, &studios, library)?,
             genres: all(&db, &genres, library)?,
             decades: all(&db, &of_titles("year / 10 * 10", "DESC"), library)?,
             age_ratings: all(&db, &of_titles("json_extract(json, '$.OfficialRating')", ""), library)?,
@@ -481,12 +518,38 @@ impl Store {
              ON CONFLICT(item, mark) DO UPDATE SET value = excluded.value",
             params![item, mark.as_str(), value],
         )?;
+        if mark == PendingMark::Played {
+            // Either way there is no place to go on from any more.
+            self.writer().execute("DELETE FROM marks WHERE item = ?1 AND mark = 'position'", [item])?;
+        }
+        Ok(())
+    }
+
+    /// How far somebody has come in a book, for the server to hear of.
+    pub fn queue_position(&self, item: &str, ticks: i64) -> Result<(), CacheError> {
+        self.writer().execute(
+            "INSERT INTO marks (item, mark, value) VALUES (?1, 'position', ?2)
+             ON CONFLICT(item, mark) DO UPDATE SET value = excluded.value",
+            params![item, ticks],
+        )?;
+        Ok(())
+    }
+
+    pub fn queued_positions(&self) -> Result<Vec<(String, i64)>, CacheError> {
+        let db = self.reader();
+        let mut query = db.prepare_cached("SELECT item, value FROM marks WHERE mark = 'position'")?;
+        Ok(query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?)
+    }
+
+    pub fn unqueue_position(&self, item: &str, ticks: i64) -> Result<(), CacheError> {
+        self.writer()
+            .execute("DELETE FROM marks WHERE item = ?1 AND mark = 'position' AND value = ?2", params![item, ticks])?;
         Ok(())
     }
 
     pub fn queued_marks(&self) -> Result<Vec<(String, PendingMark, bool)>, CacheError> {
         let db = self.reader();
-        let mut query = db.prepare_cached("SELECT item, mark, value FROM marks")?;
+        let mut query = db.prepare_cached("SELECT item, mark, value FROM marks WHERE mark <> 'position'")?;
         let marks = query
             .query_map([], |r| {
                 let mark: String = r.get(1)?;
@@ -526,7 +589,7 @@ const CARD: &str = "id, name, year, kind, json ->> '$.ImageTags.Primary', favori
     CASE WHEN kind = 'Audio' THEN json ->> '$.Album' END,
     CASE WHEN kind = 'Audio' THEN json ->> '$.AlbumId' END,
     CASE WHEN kind = 'Audio' THEN json ->> '$.AlbumPrimaryImageTag' END,
-    CASE WHEN kind IN ('Audio', 'MusicAlbum') THEN json ->> '$.RunTimeTicks' END";
+    CASE WHEN kind IN ('Audio', 'MusicAlbum') THEN json ->> '$.RunTimeTicks' END, substr(sort_name, 1, 1)";
 
 fn card(r: &Row<'_>) -> rusqlite::Result<Card> {
     let played = r.get(6)?;
@@ -549,7 +612,9 @@ fn card(r: &Row<'_>) -> rusqlite::Result<Card> {
             ticks: r.get(14)?,
         }))
     });
+    let first: Option<String> = r.get(15)?;
     Ok(Card {
+        letter: first.and_then(|f| f.chars().next()),
         id: r.get(0)?,
         name: r.get(1)?,
         year: r.get(2)?,
@@ -601,6 +666,14 @@ fn keep_details(new: &Item, old: Option<&Item>) -> Item {
         if item.remote_trailers.is_empty() {
             item.remote_trailers.clone_from(&old.remote_trailers);
         }
+        // The server doesn't know how long a book is.
+        let (now, before) = (&mut item.user_data, &old.user_data);
+        if item.kind == ItemKind::Book
+            && now.played_percentage.is_none()
+            && now.playback_position_ticks == before.playback_position_ticks
+        {
+            now.played_percentage = before.played_percentage;
+        }
         if item.extra_type.is_none() {
             item.extra_type.clone_from(&old.extra_type);
         }
@@ -634,6 +707,50 @@ mod tests {
 
     fn names(items: &[Item]) -> Vec<&str> {
         items.iter().map(|i| i.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_place_in_a_book_is_kept_until_the_server_has_it() {
+        let (_dir, s) = store();
+        let book = Item { kind: ItemKind::Book, ..item("1", "Tides") };
+        s.put(std::slice::from_ref(&book), Some("b")).unwrap();
+        s.queue_position("1", 500).unwrap();
+        s.update_user_data("1", |d| (d.playback_position_ticks, d.played_percentage) = (500, Some(40.0))).unwrap();
+        // A list from a server that hasn't heard, and doesn't know how long books are.
+        s.put(std::slice::from_ref(&book), Some("b")).unwrap();
+        let data = || s.item("1").unwrap().unwrap().user_data;
+        assert_eq!((data().playback_position_ticks, data().played_percentage), (500, Some(40.0)));
+        assert_eq!(s.queued_positions().unwrap(), [("1".into(), 500)]);
+        assert!(s.queued_marks().unwrap().is_empty());
+        s.unqueue_position("1", 400).unwrap();
+        assert_eq!(s.queued_positions().unwrap().len(), 1, "that was an older place");
+        s.queue_mark("1", PendingMark::Played, true).unwrap();
+        assert!(s.queued_positions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn photos_come_in_the_order_they_were_taken() {
+        let (_dir, s) = store();
+        let of = |id: &str, kind, taken: &str| Item {
+            kind,
+            production_year: Some(2025),
+            premiere_date: Some(taken.into()),
+            ..item(id, id)
+        };
+        let all = [
+            of("a", ItemKind::Photo, "2025-03-01T10:00:00.0000000Z"),
+            of("b", ItemKind::Photo, "2025-07-01T10:00:00.0000000Z"),
+            of("c", ItemKind::Video, "2025-05-01T10:00:00.0000000Z"),
+            of("d", ItemKind::PhotoAlbum, "2025-01-01T10:00:00.0000000Z"),
+        ];
+        s.put(&all, Some("p")).unwrap();
+        let ids = |part, reversed| {
+            let cards = s.cards("p", &View { part, sort: Sort::Year, reversed, ..View::default() }).unwrap();
+            cards.into_iter().map(|c| c.id).collect::<String>()
+        };
+        assert_eq!(ids(Part::Titles, false), "bca");
+        assert_eq!(ids(Part::Titles, true), "acb");
+        assert_eq!([Part::Photos, Part::Videos, Part::Albums].map(|p| ids(p, false)), ["ba", "c", "d"]);
     }
 
     #[test]
@@ -698,6 +815,8 @@ mod tests {
         a.official_rating = Some("PG".into());
         a.run_time_ticks = Some(100);
         let mut b = item("b", "Beta");
+        b.studios = vec![jellyvision_api::Named { name: "Blue Door".into(), ..Default::default() }];
+        b.sort_name = Some("beta".into());
         b.genres = vec!["Drama".into()];
         b.run_time_ticks = Some(200);
         b.user_data.playback_position_ticks = 5;
@@ -718,10 +837,13 @@ mod tests {
         assert_eq!(view(View { genre: Some("Drama".into()), ..View::default() }), "ab");
         assert_eq!(view(View { genre: Some("Drama".into()), decade: Some(2020), ..View::default() }), "b");
         assert_eq!(view(View { age_rating: Some("PG".into()), ..View::default() }), "a");
+        assert_eq!(view(View { studio: Some("Blue Door".into()), ..View::default() }), "b");
+        assert_eq!(s.cards("lib", &View::default()).unwrap()[1].letter, Some('b'));
         let facets = Facets {
             genres: vec!["Drama".into(), "Science Fiction".into()],
             decades: vec![2020, 1990],
             age_ratings: vec!["PG".into()],
+            studios: vec!["Blue Door".into()],
         };
         assert_eq!(s.facets("lib").unwrap(), facets);
     }

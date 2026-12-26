@@ -20,7 +20,14 @@ pub fn picture(id: &str, kind: &str, width: u32) -> Vec<u8> {
         || id.contains('e') && id.starts_with("series") && id.contains("s1e")
         || id.contains("s2e");
     let width = width.clamp(16, 1920);
-    let height = if wide { width * 9 / 16 } else { width * 3 / 2 };
+    // Cameras are held either way. At full size a debug build would paint for seconds.
+    let photo = id.strip_prefix("photo").and_then(|n| n.parse::<u32>().ok());
+    let width = if photo.is_some() { width.min(1200) } else { width };
+    let height = match photo {
+        Some(n) if n % 4 != 2 => width * 2 / 3,
+        _ if wide => width * 9 / 16,
+        _ => width * 3 / 2,
+    };
     let base = r(1);
     let (top, low) = (hue(base, 0.55, 0.13), hue((base + 0.08 + r(2) * 0.2) % 1.0, 0.7, 0.58));
     let sun = (0.2 + r(3) * 0.6, 0.25 + r(4) * 0.25, 0.05 + r(5) * 0.09);

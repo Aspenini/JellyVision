@@ -59,7 +59,13 @@ impl Ui {
         let playing = self.player_in_front() && !self.has_dialog();
         let looks = matches!(pad, Pad::LookUp | Pad::LookDown | Pad::LookLeft | Pad::LookRight);
         let winds = matches!(pad, Pad::LeftTrigger | Pad::RightTrigger);
-        if again && !(looks || winds && playing) {
+        let shoulders = matches!(pad, Pad::LeftShoulder | Pad::RightShoulder);
+        let over = !self.player_in_front() && !self.has_dialog();
+        let (leafing, reading) = (over && self.leafing.is_some(), over && self.reading.is_some());
+        if again && !(looks || winds && (playing || leafing) || shoulders && leafing) {
+            return;
+        }
+        if leafing && self.on_leaf_pad(pad, tx) || reading && self.on_book_pad(pad, tx) {
             return;
         }
         match pad {

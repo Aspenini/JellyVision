@@ -4,6 +4,7 @@ use super::scroller;
 use crate::art;
 use crate::format;
 use crate::icons::*;
+use crate::lang::{later, tr, trf};
 use crate::parts::{CAPTION, GAP, Room, Tile, button, choices, empty, picture, progress_bar, round};
 use crate::queue::Repeat;
 use crate::state::{Page, Ui};
@@ -22,8 +23,12 @@ pub(crate) enum Tab {
     Schedule,
 }
 
-const TABS: [(Tab, &str); 4] =
-    [(Tab::Now, "On now"), (Tab::Guide, "Guide"), (Tab::Recordings, "Recordings"), (Tab::Schedule, "Scheduled")];
+const TABS: [(Tab, &str); 4] = [
+    (Tab::Now, later("On now")),
+    (Tab::Guide, later("Guide")),
+    (Tab::Recordings, later("Recordings")),
+    (Tab::Schedule, later("Scheduled")),
+];
 
 const HALF_HOUR: i64 = 1800;
 const DAY: i64 = 24 * 3600;
@@ -119,13 +124,13 @@ impl Ui {
             }
             Event::Recordings(all) => self.live.recordings = Some(all),
             Event::Schedule { timers, series } => self.live.schedule = Some((timers, series)),
-            Event::LiveFailed(why) => self.live.failed = Some(why),
+            Event::LiveFailed(e) => self.live.failed = Some(crate::trouble::reason(&e)),
             Event::Recorded(what) => {
                 self.say(
                     match what {
-                        Record::Once(_) => "It will be recorded.",
-                        Record::Series(_) => "The series will be recorded.",
-                        Record::Cancel(_) | Record::CancelSeries(_) => "It won't be recorded any more.",
+                        Record::Once(_) => tr("It will be recorded."),
+                        Record::Series(_) => tr("The series will be recorded."),
+                        Record::Cancel(_) | Record::CancelSeries(_) => tr("It won't be recorded any more."),
                     }
                     .into(),
                 );
@@ -179,8 +184,8 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
         .pt(34.0)
         .pb(22.0)
         .gap(18.0)
-        .child(text("Live TV").font(font::PAGE).color(t.text))
-        .child(choices(s, "live", "Show", &TABS, live.tab, |s, tab, tx| {
+        .child(text(tr("Live TV")).font(font::PAGE).color(t.text))
+        .child(choices(s, "live", tr("Show"), &TABS, live.tab, |s, tab, tx| {
             s.live.tab = tab;
             s.live.failed = None;
             if tab == Tab::Now {
@@ -196,7 +201,10 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
         (Tab::Now | Tab::Guide, _) if live.guide.is_some() => {
             let guide = live.guide.as_ref().expect("just looked");
             if guide.channels.is_empty() {
-                message("No channels", "They show up here once your server has a tuner or a list of channels set up.")
+                message(
+                    tr("No channels"),
+                    tr("They show up here once your server has a tuner or a list of channels set up."),
+                )
             } else if live.tab == Tab::Now {
                 on_now(room, guide)
             } else {
@@ -204,14 +212,18 @@ pub(super) fn view(s: &Ui, room: Room) -> El {
             }
         }
         (Tab::Recordings, _) if live.recordings.is_some() => match live.recordings.as_deref() {
-            None | Some([]) => message("Nothing recorded yet", "Pick a programme in the guide to have it recorded."),
+            None | Some([]) => {
+                message(tr("Nothing recorded yet"), tr("Pick a programme in the guide to have it recorded."))
+            }
             Some(all) => recordings(s, room, all),
         },
         (Tab::Schedule, _) if live.schedule.is_some() => match &live.schedule {
             Some((timers, series)) if !timers.is_empty() || !series.is_empty() => schedule(s, room, timers, series),
-            _ => message("Nothing is going to be recorded", "Pick a programme in the guide to have it recorded."),
+            _ => {
+                message(tr("Nothing is going to be recorded"), tr("Pick a programme in the guide to have it recorded."))
+            }
         },
-        (_, Some(why)) => message("This can't be shown", why),
+        (_, Some(why)) => message(tr("This can't be shown"), why),
         _ => el(),
     };
     page.child(body).child(el().h(room.foot()))
@@ -266,12 +278,12 @@ fn channel(s: &Ui, c: &Channel, now: i64, w: f32) -> El {
     let id = c.item.id.clone();
     let narrow = w < 600.0;
     let show = c.on_at(now);
-    let what = show.map_or_else(|| "Nothing is known about what is on".to_owned(), |x| title(&x.item));
+    let what = show.map_or_else(|| tr("Nothing is known about what is on").to_owned(), |x| title(&x.item));
     let bar = if narrow { 0.0 } else { 150.0 };
     let line = row()
         .key(format!("channel-{id}"))
         .role("button")
-        .label(format!("Watch {}: {what}", c.item.name))
+        .label(trf!("Watch {channel}: {what}", channel = c.item.name, what = what))
         .grow(1.0)
         .min_w(0.0)
         .h(68.0)
@@ -306,14 +318,16 @@ fn channel(s: &Ui, c: &Channel, now: i64, w: f32) -> El {
                         .fill(t.text.alpha(0.16))
                         .child(el().size((bar * part).max(4.0), 4.0).radius(2.0).fill(t.accent))
                 }))
-                .children((bar == 0.0).then(|| text(format!("{left} min left")).font(font::META).color(t.faint)))
+                .children(
+                    (bar == 0.0).then(|| text(trf!("{left} min left", left = left)).font(font::META).color(t.faint)),
+                )
         }));
     let (id, loved) = (c.item.id.clone(), c.item.user_data.is_favorite);
     let heart = round(
         s,
         &format!("love-{id}"),
         if loved { &HEART_FULL } else { &HEART },
-        if loved { "Remove from favourites" } else { "Add to favourites" },
+        if loved { tr("Remove from favourites") } else { tr("Add to favourites") },
         loved,
     );
     let heart = heart.size(40.0, 40.0).fill(t.text.alpha(0.0)).on_press(move |s: &mut Ui| s.love_channel(&id));
@@ -342,8 +356,8 @@ fn times(s: &Ui, room: Room) -> El {
     let days: Vec<(i64, String)> = (0..if room.narrow() { 3 } else { 7 })
         .map(|n| {
             let name = match n {
-                0 => "Today".to_owned(),
-                1 => "Tomorrow".to_owned(),
+                0 => tr("Today").to_owned(),
+                1 => tr("Tomorrow").to_owned(),
                 n => format::weekday(format::now() + n * DAY),
             };
             (n, name)
@@ -358,13 +372,13 @@ fn times(s: &Ui, room: Room) -> El {
             row()
                 .gap(8.0)
                 .items_center()
-                .child(step("guide-earlier", &LEFT, "Earlier", |s| -s.live.span.get()))
-                .child(step("guide-later", &RIGHT, "Later", |s| s.live.span.get()))
+                .child(step("guide-earlier", &LEFT, tr("Earlier"), |s| -s.live.span.get()))
+                .child(step("guide-later", &RIGHT, tr("Later"), |s| s.live.span.get()))
                 .child(row().w(128.0).pl(6.0).child(
                     text(format!("{} {}", format::weekday(from), format::time(from))).font(font::TIME).color(t.soft),
                 )),
         )
-        .child(choices(s, "guide-day", "Day", &days, ahead.max(0) / DAY, |s, day, _| s.look_ahead(day * DAY)))
+        .child(choices(s, "guide-day", tr("Day"), &days, ahead.max(0) / DAY, |s, day, _| s.look_ahead(day * DAY)))
 }
 
 fn programme(s: &Ui, room: Room, guide: &Guide) -> El {
@@ -430,7 +444,7 @@ fn guide_row(s: &Ui, c: &Channel, (side, line, h): (f32, f32, f32), (from, span)
     let station = row()
         .key(format!("channel-{id}"))
         .role("button")
-        .label(format!("Watch {}", c.item.name))
+        .label(trf!("Watch {channel}", channel = c.item.name))
         .size(side - 8.0, h - 6.0)
         .gap(10.0)
         .px(6.0)
@@ -455,7 +469,8 @@ fn guide_row(s: &Ui, c: &Channel, (side, line, h): (f32, f32, f32), (from, span)
         let (channel, show) = (c.item.clone(), p.clone());
         let name = if p.start < from { format!("‹ {}", p.item.name) } else { p.item.name.clone() };
         let wide = right - left;
-        let red = is_recorded(&p.item).then(|| el().size(8.0, 8.0).radius(4.0).fill(red()).label("Will be recorded"));
+        let red =
+            is_recorded(&p.item).then(|| el().size(8.0, 8.0).radius(4.0).fill(red()).label(tr("Will be recorded")));
         col()
             .key(format!("show-{}", p.item.id))
             .role("button")
@@ -493,7 +508,7 @@ fn guide_row(s: &Ui, c: &Channel, (side, line, h): (f32, f32, f32), (from, span)
             .items_center()
             .radius(9.0)
             .fill(t.text.alpha(0.03))
-            .child(text("No programme").font(font::META).color(t.faint))
+            .child(text(tr("No programme")).font(font::META).color(t.faint))
     });
     row()
         .size(side + line, h)
@@ -518,12 +533,12 @@ pub(super) fn dialog(s: &Ui, room: Room, open: &Showing) -> El {
     if show.start <= now && now < show.end {
         let id = channel.id.clone();
         buttons = buttons.child(
-            button(s, "show-first", Some(&PLAY), "Watch", true)
+            button(s, "show-first", Some(&PLAY), tr("Watch"), true)
                 .on_press(move |s: &mut Ui, tx: &mut Tx| s.tune(&id, tx)),
         );
     } else {
-        buttons =
-            buttons.child(button(s, "show-first", None, "Close", true).on_press(|s: &mut Ui| s.live.showing = None));
+        buttons = buttons
+            .child(button(s, "show-first", None, tr("Close"), true).on_press(|s: &mut Ui| s.live.showing = None));
     }
     let act = |key: &str, label: &str, what: Record| {
         button(s, key, Some(&RECORD), label, false)
@@ -531,14 +546,14 @@ pub(super) fn dialog(s: &Ui, room: Room, open: &Showing) -> El {
     };
     if show.end > now {
         buttons = buttons.child(match &item.timer_id {
-            Some(timer) => act("show-record", "Don't record", Record::Cancel(timer.clone())),
-            None => act("show-record", "Record", Record::Once(item.id.clone())),
+            Some(timer) => act("show-record", tr("Don't record"), Record::Cancel(timer.clone())),
+            None => act("show-record", tr("Record"), Record::Once(item.id.clone())),
         });
     }
     if item.is_series == Some(true) || item.series_timer_id.is_some() {
         buttons = buttons.child(match &item.series_timer_id {
-            Some(timer) => act("show-series", "Don't record the series", Record::CancelSeries(timer.clone())),
-            None => act("show-series", "Record the series", Record::Series(item.id.clone())),
+            Some(timer) => act("show-series", tr("Don't record the series"), Record::CancelSeries(timer.clone())),
+            None => act("show-series", tr("Record the series"), Record::Series(item.id.clone())),
         });
     }
     let overview = item.overview.clone().filter(|o| !o.is_empty());
@@ -564,7 +579,7 @@ pub(super) fn dialog(s: &Ui, room: Room, open: &Showing) -> El {
                 .gap(8.0)
                 .items_center()
                 .child(el().size(9.0, 9.0).radius(4.5).fill(red()))
-                .child(text("Will be recorded").font(font::META).color(t.text))
+                .child(text(tr("Will be recorded")).font(font::META).color(t.text))
         }))
         .children(overview.map(|o| {
             col()
@@ -623,9 +638,15 @@ fn schedule(s: &Ui, room: Room, timers: &[Timer], series: &[Timer]) -> El {
                     .child(text(under).font(font::META).color(t.faint).truncate()),
             )
             .child(
-                round(s, &format!("cancel-{}", timer.id), &CLOSE, &format!("Don't record {}", timer.name), false)
-                    .size(40.0, 40.0)
-                    .on_press(move |s: &mut Ui| s.engine.send(Command::Record(cancel.clone()))),
+                round(
+                    s,
+                    &format!("cancel-{}", timer.id),
+                    &CLOSE,
+                    &trf!("Don't record {name}", name = timer.name),
+                    false,
+                )
+                .size(40.0, 40.0)
+                .on_press(move |s: &mut Ui| s.engine.send(Command::Record(cancel.clone()))),
             )
     };
     let time = |x: &Option<String>| x.as_deref().and_then(moment);
@@ -636,14 +657,14 @@ fn schedule(s: &Ui, room: Room, timers: &[Timer], series: &[Timer]) -> El {
         let when = time(&x.start_date)
             .zip(time(&x.end_date))
             .map(|(from, to)| format!("{} {} – {}", format::date(from), format::time(from), format::time(to)));
-        let state = busy.then(|| "Recording now".to_owned());
+        let state = busy.then(|| tr("Recording now").to_owned());
         let under = [state, when, x.channel_name.clone()].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
         line(x, under, busy, Record::Cancel(x.id.clone()))
     });
     let whole = series.iter().map(|x| {
         let channel = x.channel_name.clone().filter(|_| x.record_any_channel != Some(true));
-        let under =
-            channel.map_or_else(|| "Every episode, on any channel".to_owned(), |c| format!("Every episode on {c}"));
+        let under = channel
+            .map_or_else(|| tr("Every episode, on any channel").to_owned(), |c| trf!("Every episode on {c}", c = c));
         line(x, under, false, Record::CancelSeries(x.id.clone()))
     });
     let part = |title: &str, lines: Vec<El>| {
@@ -653,8 +674,8 @@ fn schedule(s: &Ui, room: Room, timers: &[Timer], series: &[Timer]) -> El {
     col()
         .key("schedule")
         .pl(room.left())
-        .children(part("Programmes", single.collect()))
-        .children(part("Series", whole.collect()))
+        .children(part(tr("Programmes"), single.collect()))
+        .children(part(tr("Series"), whole.collect()))
 }
 
 /// Servers keep those that are through for a while.

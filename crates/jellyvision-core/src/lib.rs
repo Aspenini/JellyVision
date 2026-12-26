@@ -7,14 +7,20 @@
 #![forbid(unsafe_code)]
 
 mod art;
+mod books;
 mod config;
 mod engine;
+mod manage;
 mod relay;
 
-pub use config::{Account, Config, Dirs, Quality, SecretStore, ThemeName};
+pub use books::{BookError, Leaf, Place, Sheet};
+pub use config::{Account, Config, Dirs, Picture, Quality, SecretStore, ThemeName};
 pub use engine::{
-    AddTo, Channel, Command, Detail, Engine, Event, Gather, Guide, HomeRow, HomeRowKind, Moment, Network, Offer,
-    Password, Playback, PlaylistEdit, Record, Show, SignInError, Steer, Subtitle, Tick, TickKind, Want,
+    AddTo, Channel, Command, Conversion, Detail, Engine, Event, Gather, Guide, HomeRow, HomeRowKind, Moment, Network,
+    Offer, Password, Playback, PlaylistEdit, Record, Show, SignInError, Steer, Subtitle, Tick, TickKind, Trouble, Want,
+    shows_latest,
 };
 pub use jellyvision_api::{self as api, ImageKind, ImageRef, Item, ItemKind};
+pub use jellyvision_books::{self as reading, Book};
 pub use jellyvision_cache::{Card, Facets, Filter, Music, Part, Sort, View};
+pub use manage::{Deed, Overview, Seen, Topic};

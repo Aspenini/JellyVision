@@ -102,6 +102,7 @@ pub struct Status {
     pub dropped_frames: i64,
     /// Frames a second, `0.0` while unknown.
     pub fps: f64,
+    pub facts: Facts,
     /// Where sound can go. Known from the start, whatever is playing.
     pub devices: Arc<[Device]>,
 }
@@ -114,9 +115,42 @@ pub struct Device {
     pub name: String,
 }
 
-/// How everything played should sound and read.
+/// How a video is fitted to a screen of another shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fit {
+    /// All of it, with bars where it ends.
+    #[default]
+    Whole,
+    /// Without bars; what sticks out is cut off.
+    Fill,
+    /// Without bars, and out of shape.
+    Stretch,
+    /// Shown in this shape whatever the file says, width by height.
+    Shape(u8, u8),
+}
+
+/// What arrives and how it is played, for those who want to know. Unknown is empty or zero.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Facts {
+    pub video_codec: String,
+    pub width: i64,
+    pub height: i64,
+    /// `pq` and `hlg` are the high dynamic ranges.
+    pub gamma: String,
+    /// Bits a second.
+    pub video_bitrate: f64,
+    pub audio_codec: String,
+    pub channels: i64,
+    pub sample_rate: i64,
+    pub audio_bitrate: f64,
+    /// Bytes a second from the network.
+    pub network: f64,
+}
+
+/// How everything played should look, sound and read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preferences {
+    pub fit: Fit,
     /// A [`Device::id`]. Empty, or one that isn't there now, leaves it to the system.
     pub device: String,
     /// Formats a receiver decodes itself: `ac3`, `eac3`, `dts`, `dts-hd`, `truehd`.
@@ -144,6 +178,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            fit: Fit::Whole,
             device: String::new(),
             passthrough: Vec::new(),
             exclusive: false,
@@ -183,6 +218,7 @@ impl Default for Status {
             decoder: String::new(),
             dropped_frames: 0,
             fps: 0.0,
+            facts: Facts::default(),
             devices: Arc::new([]),
         }
     }

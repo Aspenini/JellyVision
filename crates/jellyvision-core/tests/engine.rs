@@ -60,7 +60,7 @@ impl App {
     fn playable(&self) -> Arc<Playback> {
         self.wait("playback", |e| match e {
             Event::Playable(p) => Some(p.clone()),
-            Event::PlayFailed(why) => panic!("{why}"),
+            Event::PlayFailed(why) => panic!("{why:?}"),
             _ => None,
         })
     }
@@ -95,7 +95,7 @@ fn fresh(movies: usize) -> (Server, tempfile::TempDir, App) {
     let server = Server::start(0, movies).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let app = App::start(dir.path(), Arc::default());
-    app.wait("the sign-in page", |e| matches!(e, Event::SignedOut { expired: false }).then_some(()));
+    app.wait("the sign-in page", |e| matches!(e, Event::SignedOut { expired: false, .. }).then_some(()));
     (server, dir, app)
 }
 
@@ -206,9 +206,9 @@ fn a_second_sync_asks_only_for_changes_and_notices_deletions() {
     server.remove("movie00100");
     app.engine.send(Command::Refresh);
     app.whole_library("library-movies", 649);
-    // Two deltas and a count for each of five libraries, and one list of ids.
+    // Two deltas and a count for each of seven libraries, and one list of ids.
     std::thread::sleep(Duration::from_millis(300));
-    assert!(server.count("GET /Items") - before <= 16, "{}", server.count("GET /Items") - before);
+    assert!(server.count("GET /Items") - before <= 22, "{}", server.count("GET /Items") - before);
 }
 
 #[test]
@@ -384,7 +384,7 @@ fn a_revoked_token_leads_back_to_signing_in() {
     app.sign_in(&server);
     server.revoke();
     app.engine.send(Command::Home);
-    app.wait("sign-out", |e| matches!(e, Event::SignedOut { expired: true }).then_some(()));
+    app.wait("sign-out", |e| matches!(e, Event::SignedOut { expired: true, .. }).then_some(()));
     assert!(app.secrets.0.lock().unwrap().is_empty());
     assert_eq!(Config::load(&dir.path().join("config")).account, None);
 }
@@ -419,4 +419,61 @@ fn artwork_arrives_and_is_kept() {
         });
     }
     assert_eq!(server.count("GET /Items/movie00001/Images"), 1);
+}
+
+#[test]
+fn several_people_share_a_computer_without_signing_each_other_out() {
+    let (server, dir, app) = fresh(20);
+    app.sign_in(&server);
+    let accounts = |app: &App| {
+        app.wait("the accounts", |e| match e {
+            Event::Accounts(all) => Some(all.clone()),
+            _ => None,
+        })
+    };
+    app.engine.send(Command::Leave);
+    app.wait("the sign-in page", |e| matches!(e, Event::SignedOut { expired: false, who: Some(_) }).then_some(()));
+    app.engine.send(Command::Connect(server.address().into()));
+    let users = app.wait("who there is", |e| match e {
+        Event::ServerFound { users, .. } => Some(users.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        users.iter().map(|u| (&*u.name, u.has_password)).collect::<Vec<_>>(),
+        [("demo", Some(true)), ("Mia", Some(false))]
+    );
+    app.engine.send(Command::SignIn { name: "Mia".into(), password: Password(String::new()) });
+    let all = accounts(&app);
+    assert_eq!(all.iter().map(|a| &*a.user_name).collect::<Vec<_>>(), ["demo", "Mia"]);
+    let signed_in = |app: &App| {
+        app.wait("somebody", |e| match e {
+            Event::SignedIn(a) => Some(a.user_name.clone()),
+            Event::SignedOut { .. } => Some("nobody".into()),
+            _ => None,
+        })
+    };
+    assert_eq!(signed_in(&app), "Mia");
+    app.engine.send(Command::SwitchTo(all[0].clone()));
+    assert_eq!(signed_in(&app), "demo");
+    assert_eq!(server.count("POST /Sessions/Logout"), 0);
+    // The interface's settings don't touch the list, whatever they were read with.
+    app.engine.send(Command::SaveConfig(Box::new(Config { ask_who: true, ..Config::default() })));
+    app.engine.flush().recv().unwrap_err();
+
+    let secrets = app.secrets.clone();
+    drop(app);
+    let app = App::start(dir.path(), secrets);
+    assert_eq!(accounts(&app).len(), 2);
+    assert_eq!(signed_in(&app), "nobody", "it asks who it is");
+    app.engine.send(Command::SwitchTo(all[1].clone()));
+    assert_eq!(signed_in(&app), "Mia");
+
+    app.engine.send(Command::Forget(all[0].clone()));
+    assert_eq!(accounts(&app).len(), 1);
+    assert_eq!(app.secrets.0.lock().unwrap().len(), 1, "the token went with the account");
+    // Without its token an account can still be picked, but has to sign in again.
+    app.engine.send(Command::SwitchTo(all[0].clone()));
+    app.wait("a question for the password", |e| {
+        matches!(e, Event::SignedOut { expired: true, who: Some(a) } if a.user_name == "demo").then_some(())
+    });
 }

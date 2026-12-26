@@ -21,10 +21,11 @@ pub fn kinds_for(collection_type: Option<&str>) -> Option<&'static str> {
         Some("tvshows") => Some("Series"),
         Some("boxsets") => Some("BoxSet"),
         Some("playlists") => Some("Playlist"),
-        Some("homevideos") => Some("Video"),
+        Some("homevideos" | "photos") => Some("Video,Photo,PhotoAlbum"),
+        Some("books") => Some("Book,AudioBook"),
         Some("musicvideos") => Some("MusicVideo"),
         Some("music") => Some("MusicAlbum,Audio"),
-        None => Some("Movie,Series,Video"),
+        None => Some("Movie,Series,Video,Photo,PhotoAlbum,Book,AudioBook"),
         _ => None,
     }
 }
